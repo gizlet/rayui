@@ -263,9 +263,9 @@ impl Runtime {
                         focus = Some(to);
                         self.reveal = true;
                         self.sounds.push(Sfx::Move);
-                    } else if let Some(i) = focus {
+                    } else {
                         // Nothing more that way: show the rest of the content.
-                        self.scroll_on(layout, i, dir);
+                        self.scroll_on(layout, focus, dir);
                     }
                 }
                 Action::Adjust(steps) => {
@@ -442,24 +442,36 @@ impl Runtime {
     }
 
     /// Scrolls the nearest container of node `i` that can still move toward `dir`.
-    fn scroll_on<M>(&mut self, layout: &Layout<M>, i: usize, dir: Dir) {
-        let mut at = layout.nodes[i].scroller;
+    /// Scrolls the nearest container of the focus that can still move toward
+    /// `dir`; with no focus or none of its own, the topmost scroller of the
+    /// active layer (a dialog's long text, a page of text). True when one moved.
+    fn scroll_on<M>(&mut self, layout: &Layout<M>, focus: Option<usize>, dir: Dir) -> bool {
+        let mut at = focus.and_then(|i| layout.nodes[i].scroller);
         while let Some(s) = at {
-            let node = &layout.nodes[s];
-            if let Some(info) = layout.scrolls.get(&node.id) {
-                let along = matches!(
-                    (info.axis, dir.horizontal()),
-                    (crate::element::Axis::Column, false) | (crate::element::Axis::Row, true)
-                );
-                let state = self.scroll.entry(node.id).or_default();
-                let next = (state.target + dir.sign() * info.viewport * 0.4).clamp(0.0, info.max_offset());
-                if along && (next - state.target).abs() > 0.5 {
-                    state.target = next;
-                    return;
-                }
+            if self.scroll_by(layout, s, dir) {
+                return true;
             }
-            at = node.scroller;
+            at = layout.nodes[s].scroller;
         }
+        let range = layout.active_range();
+        range.clone().rev().any(|s| layout.nodes[s].el.scroll && self.scroll_by(layout, s, dir))
+    }
+
+    /// Scrolls container `s` a step toward `dir` when it can; true when it moved.
+    fn scroll_by<M>(&mut self, layout: &Layout<M>, s: usize, dir: Dir) -> bool {
+        let node = &layout.nodes[s];
+        let Some(info) = layout.scrolls.get(&node.id) else { return false };
+        let along = matches!(
+            (info.axis, dir.horizontal()),
+            (crate::element::Axis::Column, false) | (crate::element::Axis::Row, true)
+        );
+        let state = self.scroll.entry(node.id).or_default();
+        let next = (state.target + dir.sign() * info.viewport * 0.4).clamp(0.0, info.max_offset());
+        if along && (next - state.target).abs() > 0.5 {
+            state.target = next;
+            return true;
+        }
+        false
     }
 
     /// Scrolls the focus's containers so it is in view, with room for a neighbor.
@@ -1041,6 +1053,20 @@ mod tests {
             l.nodes.iter().find(|n| matches!(&n.el.widget, Widget::Button { label, .. } if label == "ok")).unwrap();
         assert!(ok.rect.y >= 0.0 && ok.rect.bottom() <= 720.0, "{:?}", ok.rect);
         assert!(l.scrolls.values().any(|s| s.max_offset() > 0.0), "the body scrolls");
+    }
+
+    #[test]
+    fn the_pad_scrolls_a_long_dialogs_text() {
+        let body = "A very long paragraph. ".repeat(200);
+        let el: Element<Msg> = crate::shell::page("p")
+            .overlay(Some(crate::shell::dialog("d", body).action("ok", Msg::Press(9)).into()))
+            .into();
+        let l = lay(&el, 1280.0, 720.0);
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        assert!(rt.scroll.values().any(|s| s.target > 0.0), "the text scrolled");
+        assert_eq!(rt.process(&l, &input(&[Action::Activate]), &theme, 0.0), [Msg::Press(9)], "focus kept on ok");
     }
 
     #[test]

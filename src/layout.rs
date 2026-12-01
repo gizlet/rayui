@@ -219,11 +219,19 @@ fn cell_width(inner_w: f32, columns: usize, gap: f32) -> f32 {
     ((inner_w - gap * (columns.saturating_sub(1)) as f32) / columns as f32).max(0.0)
 }
 
+/// The width a grid child gets in a cell: its fixed or maximum width, at most the cell's.
+fn grid_child_width<M>(c: &Element<M>, cell: f32) -> f32 {
+    match c.width {
+        Size::Fixed(v) => v.min(cell),
+        _ => clamp_w(c, cell),
+    }
+}
+
 fn row_height<M>(row: &[Element<M>], cell: f32, cx: &mut LayoutCx) -> f32 {
     row.iter()
         .map(|c| match c.height {
             Size::Fixed(h) => h,
-            _ => measure(c, cell, cx).1,
+            _ => measure(c, grid_child_width(c, cell), cx).1,
         })
         .fold(0.0, f32::max)
 }
@@ -347,8 +355,14 @@ fn arrange<'a, M>(
                 let h = row_height(chunk, cell, cx);
                 for (k, c) in chunk.iter().enumerate() {
                     let i = r * n + k;
-                    let x = inner.x + k as f32 * (cell + el.gap);
-                    place(i, c, Rect::new(x, inner.y + y - offset, cell, h), cx, out);
+                    let w = grid_child_width(c, cell);
+                    let slack = match el.align {
+                        Align::Start => 0.0,
+                        Align::Center => (cell - w) / 2.0,
+                        Align::End => cell - w,
+                    };
+                    let x = inner.x + k as f32 * (cell + el.gap) + slack;
+                    place(i, c, Rect::new(x, inner.y + y - offset, w, h), cx, out);
                 }
                 y += h + el.gap;
                 rows += 1;
@@ -623,6 +637,16 @@ pub(crate) mod tests {
         let mut cx = LayoutCx { theme: &theme, measure: &mut count, offset: &no_scroll };
         layout(&el, Rect::new(0.0, 0.0, 400.0, 100.0), &mut cx);
         assert!(count.0 < 200, "{} measurements", count.0);
+    }
+
+    #[test]
+    fn grid_children_keep_their_width_limits() {
+        let el: Element<()> = grid(2, vec![text("aaaa aaaa aaaa").wrap().max_width(40.0), spacer()]).fill();
+        let l = lay(&el, 410.0, 400.0);
+        let a = rect_of(&l, 1);
+        assert_eq!(a.w, 40.0, "drawn at the width it was measured at");
+        let line = Theme::default().typography.body.size * Theme::default().typography.body.line;
+        assert!(a.h >= line * 2.0, "and as tall as that width needs: {a:?}");
     }
 
     #[test]
