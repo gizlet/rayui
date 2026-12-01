@@ -215,7 +215,11 @@ pub fn run<A: App>(app: A) {
     let (w, h) = if KMS { (0, 0) } else { opts.size };
     let mut flags = F::FLAG_VSYNC_HINT as u32;
     if !KMS {
-        flags |= F::FLAG_MSAA_4X_HINT as u32 | F::FLAG_WINDOW_RESIZABLE as u32 | F::FLAG_WINDOW_HIGHDPI as u32;
+        flags |= F::FLAG_MSAA_4X_HINT as u32;
+    }
+    // In a browser the page sizes the canvas (see `web::fit_canvas`), not the window.
+    if !KMS && !cfg!(target_os = "emscripten") {
+        flags |= F::FLAG_WINDOW_RESIZABLE as u32 | F::FLAG_WINDOW_HIGHDPI as u32;
     }
     let title = std::ffi::CString::new(app.title().replace('\0', "")).unwrap_or_default();
     unsafe {
@@ -401,6 +405,9 @@ mod web {
     use std::os::raw::c_int;
 
     extern "C" {
+        fn emscripten_cancel_main_loop();
+        fn emscripten_get_element_css_size(target: *const std::os::raw::c_char, w: *mut f64, h: *mut f64) -> c_int;
+        fn emscripten_get_device_pixel_ratio() -> f64;
         fn emscripten_set_main_loop_arg(
             func: extern "C" fn(*mut c_void),
             arg: *mut c_void,
@@ -409,10 +416,32 @@ mod web {
         );
     }
 
+    /// Sizes the drawing buffer to the canvas as the page lays it out, in
+    /// device pixels so text stays sharp on high-density screens.
+    fn fit_canvas() {
+        let (mut w, mut h) = (0.0, 0.0);
+        if unsafe { emscripten_get_element_css_size(c"#canvas".as_ptr(), &mut w, &mut h) } != 0 || w < 1.0 || h < 1.0 {
+            return;
+        }
+        let dpr = unsafe { emscripten_get_device_pixel_ratio() }.clamp(1.0, 3.0);
+        let (w, h) = ((w * dpr).round() as i32, (h * dpr).round() as i32);
+        if unsafe { (raylib_sys::GetScreenWidth(), raylib_sys::GetScreenHeight()) } != (w, h) {
+            unsafe { raylib_sys::SetWindowSize(w, h) };
+        }
+    }
+
     extern "C" fn frame<A: App>(arg: *mut c_void) {
+        fit_canvas();
         let runner = unsafe { &mut *(arg as *mut Runner<A>) };
         if !runner.frame() {
             unsafe { raylib_sys::PollInputEvents() };
+        }
+        if runner.quit {
+            // The page stays; the app stops and lets go of its resources.
+            unsafe {
+                emscripten_cancel_main_loop();
+                drop(Box::from_raw(arg as *mut Runner<A>));
+            }
         }
     }
 

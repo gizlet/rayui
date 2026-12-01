@@ -239,6 +239,8 @@ pub struct Handlers<M> {
     pub(crate) back: Option<(M, Option<String>)>,
     pub(crate) page: Option<(StepFn<M>, Option<String>)>,
     pub(crate) text: Option<TextFn<M>>,
+    /// A pointer click only; never focusable (a dialog's scrim).
+    pub(crate) tap: Option<M>,
 }
 
 impl<M> Default for Handlers<M> {
@@ -254,6 +256,7 @@ impl<M> Default for Handlers<M> {
             back: None,
             page: None,
             text: None,
+            tap: None,
         }
     }
 }

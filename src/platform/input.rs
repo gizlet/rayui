@@ -330,6 +330,31 @@ fn held_of(pad: &RawPad, swap_ab: bool, out: &mut Vec<Held>) {
     }
 }
 
+/// Keys held when text mode starts or ends must be released before they act
+/// again: Escape that closes the on-screen keyboard must not also go back, and
+/// Enter that submits must not press the field under it.
+#[derive(Default)]
+struct KeyGate {
+    text_mode: bool,
+    blocked: Vec<i32>,
+}
+
+impl KeyGate {
+    /// Call once a frame with the keys down now.
+    fn update(&mut self, text_mode: bool, down: &[i32]) {
+        if text_mode != self.text_mode {
+            self.text_mode = text_mode;
+            self.blocked = down.to_vec();
+        } else {
+            self.blocked.retain(|k| down.contains(k));
+        }
+    }
+
+    fn allows(&self, key: i32) -> bool {
+        !self.blocked.contains(&key)
+    }
+}
+
 /// Turns held controls into actions: one on press, then repeats for directions.
 #[derive(Default)]
 struct Repeater {
@@ -364,6 +389,7 @@ pub struct Controls {
     /// A and B swapped on controllers, as Gizlet OS's setting asks (`GIZLET_SWAP_AB=1`).
     pub swap_ab: bool,
     repeater: Repeater,
+    gate: KeyGate,
     mouse: Option<(f32, f32)>,
     mouse_down: bool,
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -381,6 +407,7 @@ impl Controls {
         Controls {
             swap_ab,
             repeater: Repeater::default(),
+            gate: KeyGate::default(),
             mouse: None,
             mouse_down: false,
             #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -405,8 +432,13 @@ impl Controls {
     /// window points to logical units.
     pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, scale: f32) -> Input {
         let mut input = Input::default();
-        let key = |k: K| unsafe { ffi::IsKeyDown(k as i32) };
-        let key_pressed = |k: K| unsafe { ffi::IsKeyPressed(k as i32) || ffi::IsKeyPressedRepeat(k as i32) };
+        let down_now: Vec<i32> =
+            KEYS.iter().map(|(k, _)| *k as i32).filter(|&k| unsafe { ffi::IsKeyDown(k) }).collect();
+        self.gate.update(text_mode, &down_now);
+        let gate = &self.gate;
+        let key = |k: K| gate.allows(k as i32) && unsafe { ffi::IsKeyDown(k as i32) };
+        let key_pressed =
+            |k: K| gate.allows(k as i32) && unsafe { ffi::IsKeyPressed(k as i32) || ffi::IsKeyPressedRepeat(k as i32) };
         if text_mode {
             loop {
                 let c = unsafe { ffi::GetCharPressed() };
@@ -508,6 +540,24 @@ mod tests {
         for arrow in [K::KEY_UP, K::KEY_DOWN, K::KEY_LEFT, K::KEY_RIGHT] {
             assert!(!text_key(arrow));
         }
+    }
+
+    #[test]
+    fn keys_held_across_text_mode_changes_wait_for_release() {
+        let (esc, enter) = (K::KEY_ESCAPE as i32, K::KEY_ENTER as i32);
+        let mut gate = KeyGate::default();
+        gate.update(true, &[]);
+        assert!(gate.allows(esc));
+        // Escape closes the keyboard and is still down on the next frame.
+        gate.update(false, &[esc]);
+        assert!(!gate.allows(esc));
+        gate.update(false, &[esc]);
+        assert!(!gate.allows(esc), "still held");
+        gate.update(false, &[]);
+        assert!(gate.allows(esc), "released");
+        // Enter that opened the keyboard does not type into it.
+        gate.update(true, &[enter]);
+        assert!(!gate.allows(enter));
     }
 
     #[test]

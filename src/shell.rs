@@ -178,6 +178,15 @@ impl<M: Clone + 'static> Page<M> {
         self
     }
 
+    /// [`Page::on_back_hint`] when `on` holds; otherwise no B handler.
+    pub fn on_back_hint_if(self, on: bool, msg: M, hint: impl Into<String>) -> Self {
+        if on {
+            self.on_back_hint(msg, hint)
+        } else {
+            self
+        }
+    }
+
     /// A dialog, keyboard or toast over the page.
     pub fn overlay(mut self, el: Option<Element<M>>) -> Self {
         self.overlays.extend(el);
@@ -343,8 +352,12 @@ impl<M: Clone + 'static> From<Dialog<M>> for Element<M> {
             .child(row(actions).gap(14.0).justify(Justify::End).fill_width());
         let mut sheet = crate::widgets::card(inner).fill_width().max_width(680.0).elevation(3).pad(30.0);
         sheet.widget = Widget::Surface { color: None, role: Role::Surface, radius: 28.0, elevation: 3, border: false };
-        let scrim = Element::new(Widget::Scrim).fill();
-        let mut root = stack([scrim, sheet]).fill().center().padding(Insets::all(40.0)).modal().appear();
+        let mut scrim = Element::new(Widget::Scrim).fill();
+        // A click outside the sheet goes back, as B does.
+        scrim.on.tap = d.on_back.clone();
+        // The scrim covers the whole screen; the sheet keeps a margin from its edges.
+        let sheet = stack([sheet]).fill().center().padding(Insets::all(40.0));
+        let mut root = stack([scrim, sheet]).fill().modal().appear();
         if let Some(b) = d.on_back {
             root = root.on_back(b);
         }

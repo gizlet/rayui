@@ -191,13 +191,13 @@ fn button(p: &mut Painter, r: Rect, label: &str, icon: Option<Icon>, style: Butt
     state_layer(p, r, radius, fg, s);
     let fg = disabled(p, fg, s);
     let st = p.theme.text(Type::Label);
-    let lw = p.measure(label, st.size, st.weight);
     let iw = if icon.is_some() { st.size + 10.0 } else { 0.0 };
+    let label = p.fit(label, (r.w - r.h * 0.6 - iw).max(0.0), st.size, st.weight);
+    let lw = p.measure(&label, st.size, st.weight);
     let x = r.cx() - (lw + iw) / 2.0;
     if let Some(i) = icon {
         i.draw(p, x + st.size / 2.0, r.cy(), st.size * 1.1, fg, bg.unwrap_or(background_hole(p)));
     }
-    let label = p.fit(label, r.w - 20.0, st.size, st.weight);
     p.text_mid(&label, x + iw, r.cy(), st.size, st.weight, fg);
 }
 

@@ -13,6 +13,9 @@ target=wasm32-unknown-emscripten
 command -v emcc >/dev/null || { echo "emcc is not on PATH; install emscripten" >&2; exit 1; }
 # raylib-sys builds raylib with these and refuses to build without them; Rust
 # links with emcc, which reads them too.
+# bindgen reads raylib.h for wasm: give it emscripten's headers, not the host's.
+sysroot=$(em-config CACHE)/sysroot
+export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--sysroot=$sysroot -isystem $sysroot/include"
 export EMCC_CFLAGS="-O3 -sUSE_GLFW=3 -sGL_ENABLE_GET_PROC_ADDRESS=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576"
 
 cd "$root"

@@ -352,6 +352,13 @@ impl Runtime {
                     self.sounds.push(Sfx::Move);
                 } else if slider_value(&n.el.widget).is_some() && n.el.on.change.is_some() {
                     self.sounds.push(Sfx::Move);
+                } else if let (Some(f), None) = (&n.el.on.adjust, &n.el.on.press) {
+                    // A click on a choice steps it: back on its left half, on elsewhere.
+                    msgs.push(f(if x < n.rect.x + n.rect.w * 0.5 { -1 } else { 1 }));
+                    self.sounds.push(Sfx::Move);
+                } else if let Some(m) = &n.el.on.tap {
+                    msgs.push(m.clone());
+                    self.sounds.push(Sfx::Back);
                 } else if let Some((m, _)) = &n.el.on.press {
                     msgs.push(m.clone());
                     self.sounds.push(Sfx::Confirm);
@@ -411,16 +418,20 @@ impl Runtime {
     fn reveal_focus<M>(&mut self, layout: &Layout<M>, focus: Option<usize>) {
         let Some(i) = focus else { return };
         let r = layout.nodes[i].rect;
+        // How far the inner containers' planned scrolling moves the focus.
+        let mut moved = (0.0, 0.0);
         let mut at = layout.nodes[i].scroller;
         while let Some(s) = at {
             let node = &layout.nodes[s];
             let Some(info) = layout.scrolls.get(&node.id).copied() else { break };
             let vp = node.rect.inset(node.el.padding);
             let state = self.scroll.entry(node.id).or_default();
+            let r = r.offset(moved.0, moved.1);
             let (start, end, lo, hi) = match info.axis {
                 crate::element::Axis::Column => (r.y, r.bottom(), vp.y, vp.bottom()),
                 crate::element::Axis::Row => (r.x, r.right(), vp.x, vp.right()),
             };
+            let before = state.offset;
             let room = ((end - start) * 0.6).min((hi - lo) / 4.0).max(0.0);
             // Positions are on screen at the current offset; the target is where it will be.
             let shift = state.target - state.offset;
@@ -431,6 +442,12 @@ impl Runtime {
                 state.target += end - (hi - room);
             }
             state.target = state.target.clamp(0.0, info.max_offset());
+            // Scrolling this container by d moves the focus by -d for the containers outside it.
+            let d = state.target - before;
+            match info.axis {
+                crate::element::Axis::Column => moved.1 -= d,
+                crate::element::Axis::Row => moved.0 -= d,
+            }
             at = node.scroller;
         }
     }
@@ -555,16 +572,25 @@ impl Runtime {
         let mut deferred: Option<(usize, States)> = None;
         let focus = self.focus.and_then(|id| layout.index_of(id));
         let mut i = 0;
-        let draw_node = |p: &mut Painter, k: usize, states: States| {
+        // A focused leaf is drawn after its siblings so its ring is on top; a
+        // focused container is drawn in place, under its children, and only
+        // its ring waits (`ring_only`).
+        let draw_node = |p: &mut Painter, k: usize, states: States, ring_only: bool| {
             let n = &layout.nodes[k];
             let clipped = n.clip != screen;
             if clipped {
                 p.push_clip(n.clip);
             }
-            let cx = DrawCx { states, anim: self.anim.get(&n.id).copied().unwrap_or(0.0), status, hints, swap_ab };
-            draw(p, &n.el.widget, n.rect, &cx);
+            let container = n.end > k + 1;
+            if !ring_only {
+                let states = if container { States { focused: false, ..states } } else { states };
+                let cx = DrawCx { states, anim: self.anim.get(&n.id).copied().unwrap_or(0.0), status, hints, swap_ab };
+                draw(p, &n.el.widget, n.rect, &cx);
+            }
             // Containers made focusable get the plain focus ring.
-            if states.focused && matches!(n.el.widget, Widget::None | Widget::Surface { .. } | Widget::Swatch { .. }) {
+            let plain =
+                container || matches!(n.el.widget, Widget::None | Widget::Surface { .. } | Widget::Swatch { .. });
+            if states.focused && plain && (ring_only || !container) {
                 p.focus_ring(n.rect.x, n.rect.y, n.rect.w, n.rect.h, p.theme.shape.medium, states.pop);
             }
             if clipped {
@@ -583,7 +609,7 @@ impl Runtime {
             let n = &layout.nodes[i];
             if n.el.layer != Layer::Normal {
                 if let Some((k, s)) = deferred.take() {
-                    draw_node(p, k, s);
+                    draw_node(p, k, s, layout.nodes[k].end > k + 1);
                 }
             }
             if n.clip.is_empty() || n.rect.intersect(&n.clip.grow(24.0)).is_empty() && n.end == i + 1 {
@@ -608,14 +634,17 @@ impl Runtime {
             }
             let states = self.states(layout, i, disabled_until.is_some(), now);
             if Some(i) == focus && states.focused {
+                if n.end > i + 1 {
+                    draw_node(p, i, states, false);
+                }
                 deferred = Some((i, states));
             } else {
-                draw_node(p, i, states);
+                draw_node(p, i, states, false);
             }
             i += 1;
         }
         if let Some((k, s)) = deferred.take() {
-            draw_node(p, k, s);
+            draw_node(p, k, s, layout.nodes[k].end > k + 1);
         }
         p.opacity = 1.0;
         p.origin = (0.0, 0.0);
@@ -809,6 +838,62 @@ mod tests {
         let l = lay(&closed, 1280.0, 720.0);
         rt.validate_focus(&l, 0.0);
         assert_eq!(rt.focus, b);
+    }
+
+    fn click(x: f32, y: f32) -> Input {
+        Input { pointer: vec![Pointer::Down { id: 0, x, y }, Pointer::Up { id: 0, x, y }], ..Input::default() }
+    }
+
+    #[test]
+    fn nested_scrollers_together_bring_the_focus_into_view() {
+        use crate::element::Size;
+        let inner = column((0..12).map(|i| button(format!("{i}")).on_press(Msg::Press(i)).height(Size::Fixed(60.0))))
+            .scroll()
+            .fill_width()
+            .height(Size::Fixed(300.0));
+        let el: Element<Msg> = column([spacer().height(Size::Fixed(400.0)), inner]).scroll().fill();
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        for _ in 0..11 {
+            let l = lay(&el, 400.0, 300.0);
+            rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+            for _ in 0..400 {
+                rt.step(&l, &theme, 1.0, 0.016);
+            }
+        }
+        let offset = |id| rt.offset(id);
+        let mut cx =
+            crate::layout::LayoutCx { theme: &theme, measure: &mut crate::layout::tests::Mono, offset: &offset };
+        let l = crate::layout::layout(&el, Rect::new(0.0, 0.0, 400.0, 300.0), &mut cx);
+        let f = l.index_of(rt.focus.unwrap()).unwrap();
+        let r = l.nodes[f].rect;
+        assert!(r.y >= 0.0 && r.bottom() <= 300.0, "the focused row is on screen: {r:?}");
+    }
+
+    #[test]
+    fn clicking_a_choice_steps_it() {
+        let el: Element<Msg> =
+            column([list_row("Language").choice("English").on_adjust(|d| Msg::Press(d as u8))]).fill();
+        let l = lay(&el, 400.0, 300.0);
+        let r = l.nodes[1].rect;
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        assert_eq!(rt.process(&l, &click(r.right() - 10.0, r.cy()), &theme, 0.0), [Msg::Press(1)]);
+        assert_eq!(rt.process(&l, &click(r.x + 10.0, r.cy()), &theme, 0.0), [Msg::Press(255)]);
+    }
+
+    #[test]
+    fn a_click_outside_a_dialog_goes_back_and_inside_does_not() {
+        let el: Element<Msg> = crate::shell::page("p")
+            .overlay(Some(crate::shell::dialog("d", "body").action("ok", Msg::Press(9)).on_back(Msg::Back).into()))
+            .into();
+        let l = lay(&el, 1280.0, 720.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        assert_eq!(rt.process(&l, &click(20.0, 20.0), &theme, 0.0), [Msg::Back]);
+        let sheet = l.nodes.iter().find(|n| matches!(n.el.widget, Widget::Surface { .. })).unwrap().rect;
+        assert!(rt.process(&l, &click(sheet.x + 30.0, sheet.y + 30.0), &theme, 0.0).is_empty());
+        assert!(l.focusable().iter().all(|&i| !matches!(l.nodes[i].el.widget, Widget::Scrim)));
     }
 
     #[test]

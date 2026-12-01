@@ -269,7 +269,7 @@ impl Gallery {
                 .focusable()
             })
             .collect();
-        type_rows.push(text("你好，Gizlet！こんにちは · 안녕하세요").style(Type::Title));
+        type_rows.push(text("你好，Gizlet！こんにちは").style(Type::Title));
         let shapes = [
             ("Small", theme.shape.small),
             ("Medium", theme.shape.medium),
@@ -408,7 +408,7 @@ impl App for Gallery {
     }
 
     fn seed_text(&self) -> Vec<String> {
-        LANGUAGES.iter().map(|s| s.to_string()).chain(["你好，Gizlet！こんにちは · 안녕하세요★".to_string()]).collect()
+        LANGUAGES.iter().map(|s| s.to_string()).chain(["你好，Gizlet！こんにちは★".to_string()]).collect()
     }
 
     fn tick(&mut self, cx: &mut Cx) -> bool {
@@ -441,7 +441,7 @@ impl App for Gallery {
             .key(("tab", self.tab))
             .tabs(TABS.iter().map(|s| s.to_string()).collect(), self.tab, Msg::Tab)
             .body(body)
-            .on_back_hint(Msg::Back, "Quit")
+            .on_back_hint_if(!cfg!(target_os = "emscripten"), Msg::Back, "Quit")
             .overlay(self.overlays())
             .into()
     }
@@ -450,7 +450,8 @@ impl App for Gallery {
         match msg {
             Msg::Tab(t) => self.tab = t,
             Msg::Back => {
-                if !self.nav.pop() {
+                // In a browser the page stays open, so the first page does not quit.
+                if !self.nav.pop() && !cfg!(target_os = "emscripten") {
                     cx.quit();
                 }
             }

@@ -89,7 +89,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
 | [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units, text fitting and wrapping, vector icons |
-| [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases with CJK, interface sounds, the clock and battery |
+| [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases with Chinese and Japanese (Droid Sans Fallback has no Korean), interface sounds, the clock and battery |
 
 ## Running the gallery
 

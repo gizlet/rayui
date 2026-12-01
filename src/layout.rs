@@ -6,7 +6,7 @@
 //! rectangle on screen, its clip, its layer and its subtree's extent. Hit
 //! testing and focus navigation work on this list.
 
-use crate::element::{child_id, Align, Axis, Container, Element, Id, Justify, Layer, Size};
+use crate::element::{child_id, Align, Axis, Container, Element, Id, Justify, Layer, Size, Widget};
 use crate::geom::Rect;
 use crate::paint::Measure;
 use crate::theme::Theme;
@@ -82,14 +82,17 @@ pub fn measure<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) 
         let gaps = el.gap * el.children.len().saturating_sub(1) as f32;
         match el.container {
             Container::Flex(Axis::Row) => {
-                let mut w = gaps;
+                // Heights depend on the widths the children will get, as wrapped text grows taller.
+                let (widths, _) = row_widths(el, inner_max, cx);
                 let mut h: f32 = 0.0;
-                for c in &el.children {
-                    let (cw, ch) = measure_child(c, inner_max, cx);
-                    w += cw;
+                for (c, w) in el.children.iter().zip(&widths) {
+                    let ch = match c.height {
+                        Size::Fixed(v) => v,
+                        _ => measure(c, *w, cx).1,
+                    };
                     h = h.max(ch);
                 }
-                (w, h)
+                (widths.iter().sum::<f32>() + gaps, h)
             }
             Container::Flex(Axis::Column) => {
                 let mut w: f32 = 0.0;
@@ -144,6 +147,48 @@ fn measure_child<M>(c: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32)
     (w, h)
 }
 
+/// The widths a row's children get in `avail`: fixed widths, then natural
+/// widths, then fill children sharing what is left by weight; children that
+/// do not fit shrink alike. Also returns the total fill weight.
+fn row_widths<M>(el: &Element<M>, avail: f32, cx: &mut LayoutCx) -> (Vec<f32>, f32) {
+    let mut mains = Vec::with_capacity(el.children.len());
+    let mut weight = 0.0;
+    for c in &el.children {
+        let fill = matches!(c.width, Size::Fill(_)) && !el.scroll;
+        mains.push(match c.width {
+            Size::Fixed(v) => v,
+            _ if fill => 0.0,
+            _ => measure(c, avail, cx).0,
+        });
+        if let (Size::Fill(f), true) = (c.width, fill) {
+            weight += f;
+        }
+    }
+    let gaps = el.gap * el.children.len().saturating_sub(1) as f32;
+    let free = (avail - mains.iter().sum::<f32>() - gaps).max(0.0);
+    if weight > 0.0 {
+        for (c, m) in el.children.iter().zip(mains.iter_mut()) {
+            if let Size::Fill(f) = c.width {
+                *m = clamp_w(c, free * f / weight);
+            }
+        }
+    }
+    let over = mains.iter().sum::<f32>() + gaps - avail;
+    if !el.scroll && weight == 0.0 && over > 0.0 {
+        let flexible = |c: &Element<M>| !matches!(c.width, Size::Fixed(_));
+        let shrinkable: f32 = el.children.iter().zip(&mains).filter(|(c, _)| flexible(c)).map(|(_, m)| *m).sum();
+        if shrinkable > 0.0 {
+            let k = ((shrinkable - over) / shrinkable).max(0.0);
+            for (c, m) in el.children.iter().zip(mains.iter_mut()) {
+                if flexible(c) {
+                    *m *= k;
+                }
+            }
+        }
+    }
+    (mains, weight)
+}
+
 fn cell_width(inner_w: f32, columns: usize, gap: f32) -> f32 {
     ((inner_w - gap * (columns.saturating_sub(1)) as f32) / columns as f32).max(0.0)
 }
@@ -187,71 +232,41 @@ fn arrange<'a, M>(
             let row = axis == Axis::Row;
             let (main_avail, cross_avail) = if row { (inner.w, inner.h) } else { (inner.h, inner.w) };
             let n = el.children.len();
-            let mut mains = Vec::with_capacity(n);
-            let mut crosses = Vec::with_capacity(n);
-            let mut weight = 0.0;
-            for c in &el.children {
-                let (main_size, cross_size) = if row { (c.width, c.height) } else { (c.height, c.width) };
-                if row {
-                    let fill = matches!(main_size, Size::Fill(_)) && !el.scroll;
-                    let w = match main_size {
-                        Size::Fixed(v) => v,
-                        _ if fill => 0.0,
-                        _ => measure(c, inner.w, cx).0,
-                    };
-                    if let (Size::Fill(f), true) = (main_size, fill) {
-                        weight += f;
-                    }
-                    mains.push(w);
-                    crosses.push(cross_size);
-                } else {
-                    let w = match cross_size {
+            let gaps = el.gap * n.saturating_sub(1) as f32;
+            let (mains, crosses, weight) = if row {
+                let (mains, weight) = row_widths(el, main_avail, cx);
+                (mains, el.children.iter().map(|c| c.height).collect::<Vec<_>>(), weight)
+            } else {
+                let mut mains = Vec::with_capacity(n);
+                let mut crosses = Vec::with_capacity(n);
+                let mut weight = 0.0;
+                for c in &el.children {
+                    let w = match c.width {
                         Size::Fixed(v) => v,
                         Size::Fill(_) => clamp_w(c, cross_avail),
                         Size::Fit => measure(c, cross_avail, cx).0.min(cross_avail),
                     };
-                    let fill = matches!(main_size, Size::Fill(_)) && !el.scroll;
-                    let h = match main_size {
+                    let fill = matches!(c.height, Size::Fill(_)) && !el.scroll;
+                    mains.push(match c.height {
                         Size::Fixed(v) => v,
                         _ if fill => 0.0,
                         _ => measure(c, w, cx).1,
-                    };
-                    if let (Size::Fill(f), true) = (main_size, fill) {
+                    });
+                    if let (Size::Fill(f), true) = (c.height, fill) {
                         weight += f;
                     }
-                    mains.push(h);
                     crosses.push(Size::Fixed(w));
                 }
-            }
-            let gaps = el.gap * n.saturating_sub(1) as f32;
-            let used: f32 = mains.iter().sum::<f32>() + gaps;
-            let free = (main_avail - used).max(0.0);
-            if weight > 0.0 {
-                for (c, m) in el.children.iter().zip(mains.iter_mut()) {
-                    let main_size = if row { c.width } else { c.height };
-                    if let Size::Fill(f) = main_size {
-                        *m = free * f / weight;
-                        if row {
-                            *m = clamp_w(c, *m);
-                        }
-                    }
-                }
-            }
-            // A row whose children do not fit shrinks those not of a fixed size alike.
-            let over = mains.iter().sum::<f32>() + gaps - main_avail;
-            if row && !el.scroll && weight == 0.0 && over > 0.0 {
-                let flexible = |c: &Element<M>| !matches!(c.width, Size::Fixed(_));
-                let shrinkable: f32 =
-                    el.children.iter().zip(&mains).filter(|(c, _)| flexible(c)).map(|(_, m)| *m).sum();
-                if shrinkable > 0.0 {
-                    let k = ((shrinkable - over) / shrinkable).max(0.0);
+                let free = (main_avail - mains.iter().sum::<f32>() - gaps).max(0.0);
+                if weight > 0.0 {
                     for (c, m) in el.children.iter().zip(mains.iter_mut()) {
-                        if flexible(c) {
-                            *m *= k;
+                        if let Size::Fill(f) = c.height {
+                            *m = free * f / weight;
                         }
                     }
                 }
-            }
+                (mains, crosses, weight)
+            };
             let used: f32 = mains.iter().sum::<f32>() + gaps;
             let free = (main_avail - used).max(0.0);
             let (mut pos, extra_gap) = if weight > 0.0 || el.scroll {
@@ -378,20 +393,33 @@ impl<M> Layout<'_, M> {
         let range = self.active_range();
         range
             .clone()
-            .filter(|&i| self.nodes[i].el.takes_focus() && self.reachable(i, &range) && !self.nodes[i].clip.is_empty())
+            // Out of view inside a scroller is still reachable: moving there scrolls it in.
+            .filter(|&i| {
+                let n = &self.nodes[i];
+                n.el.takes_focus() && self.reachable(i, &range) && (!n.clip.is_empty() || n.scroller.is_some())
+            })
             .collect()
     }
 
     /// The node a pointer at (x, y) acts on: the topmost interactive one under it.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let range = self.active_range();
-        range.clone().rev().find(|&i| {
+        let under = |n: &Node<M>| n.rect.contains(x, y) && n.clip.contains(x, y);
+        let i = range.clone().rev().find(|&i| {
             let n = &self.nodes[i];
-            (n.el.takes_focus() || n.el.on.select.is_some())
+            (n.el.takes_focus() || n.el.on.select.is_some() || n.el.on.tap.is_some())
                 && self.reachable(i, &range)
-                && n.rect.contains(x, y)
-                && n.clip.contains(x, y)
-        })
+                && under(n)
+        })?;
+        // A tap target (a scrim) counts only where nothing drawn over it is.
+        if self.nodes[i].el.on.tap.is_some() {
+            let covered = (self.nodes[i].end..range.end)
+                .any(|k| !matches!(self.nodes[k].el.widget, Widget::None) && under(&self.nodes[k]));
+            if covered {
+                return None;
+            }
+        }
+        Some(i)
     }
 
     /// The topmost scrolling container under (x, y).
@@ -524,6 +552,20 @@ pub(crate) mod tests {
         let (a, b, c) = (rect_of(&l, 1), rect_of(&l, 2), rect_of(&l, 3));
         assert_eq!((a.w, b.w, c.w), (60.0, 60.0, 20.0));
         assert_eq!(c.right(), 140.0);
+    }
+
+    #[test]
+    fn a_row_of_wrapped_text_is_as_tall_as_its_narrowed_children() {
+        let words = "one two three four five six";
+        let el: Element<()> =
+            column([row([text(words).wrap().fill_width(), text(words).wrap().fill_width()]).fill_width(), spacer()])
+                .fill();
+        let l = lay(&el, 300.0, 600.0);
+        let (r, a, below) = (rect_of(&l, 1), rect_of(&l, 2), rect_of(&l, 4));
+        assert_eq!(a.w, 150.0);
+        assert!(a.h > Theme::default().typography.body.size * 1.35 * 1.5, "{a:?}");
+        assert_eq!(r.h, a.h, "the row holds its tallest child");
+        assert!(below.y >= a.bottom(), "the next sibling starts below it");
     }
 
     #[test]

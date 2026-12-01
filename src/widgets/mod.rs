@@ -197,7 +197,8 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
         Widget::Progress { .. } => (max_w, 14.0),
         Widget::Spinner => (32.0, 32.0),
         Widget::Tile { subtitle, .. } => {
-            let w = max_w.min(260.0);
+            // Drawing derives the art's height from the width the tile gets, so measure with it too.
+            let w = max_w;
             let title = line_height(theme, Type::BodyStrong);
             let sub = if subtitle.is_some() { line_height(theme, Type::Caption) } else { 0.0 };
             (w, w * 0.56 + title + sub + 24.0)
