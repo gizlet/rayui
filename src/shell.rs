@@ -338,18 +338,26 @@ impl<M: Clone + 'static> Dialog<M> {
 
 impl<M: Clone + 'static> From<Dialog<M>> for Element<M> {
     fn from(d: Dialog<M>) -> Element<M> {
-        let mut inner = column([text(d.title).style(Type::Title).fill_width()]).gap(16.0).fill_width();
+        // The body scrolls when the sheet would be taller than the screen, so the
+        // title and the buttons stay in view.
+        let mut body = column::<M>([]).gap(16.0).fill_width();
         if !d.body.is_empty() {
-            inner = inner.child(text(d.body).wrap().role(Role::OnSurfaceVariant).fill_width());
+            body = body.child(text(d.body).wrap().role(Role::OnSurfaceVariant).fill_width());
         }
         if let Some(c) = d.content {
-            inner = inner.child(c);
+            body = body.child(c);
         }
         let mut actions: Vec<Element<M>> = d.actions;
         actions.reverse();
-        inner = inner
-            .child(spacer().height(Size::Fixed(8.0)))
-            .child(row(actions).gap(14.0).justify(Justify::End).fill_width());
+        let inner = column([
+            text(d.title).style(Type::Title).fill_width(),
+            body.scroll().fill_height(),
+            spacer().height(Size::Fixed(8.0)),
+            row(actions).gap(14.0).justify(Justify::End).fill_width(),
+        ])
+        .gap(16.0)
+        .fill_width()
+        .fill_height();
         let mut sheet = crate::widgets::card(inner).fill_width().max_width(680.0).elevation(3).pad(30.0);
         sheet.widget = Widget::Surface { color: None, role: Role::Surface, radius: 28.0, elevation: 3, border: false };
         let mut scrim = Element::new(Widget::Scrim).fill();

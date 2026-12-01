@@ -368,7 +368,8 @@ fn arrange<'a, M>(
                 let h = match c.height {
                     Size::Fixed(v) => v,
                     Size::Fill(_) => inner.h,
-                    Size::Fit => measure(c, w, cx).1,
+                    // A child taller than the stack is held to it; a scroller inside takes up the rest.
+                    Size::Fit => measure(c, w, cx).1.min(inner.h),
                 };
                 let x = match el.align {
                     Align::Start => 0.0,

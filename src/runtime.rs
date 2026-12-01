@@ -193,7 +193,9 @@ impl Runtime {
             return Some(i);
         }
         let range = layout.active_range();
-        let remembered = range.rev().filter(|&i| layout.nodes[i].el.focus_scope).find_map(|s| {
+        // The outermost scope first: the page or dialog remembers where the focus
+        // last was anywhere inside it, which an inner sibling scope cannot.
+        let remembered = range.filter(|&i| layout.nodes[i].el.focus_scope).find_map(|s| {
             let want = self.scope_focus.get(&layout.nodes[s].id)?;
             focusable.iter().copied().find(|&i| layout.nodes[i].id == *want && (s..layout.nodes[s].end).contains(&i))
         });
@@ -997,6 +999,48 @@ mod tests {
         let l = lay(&el, 400.0, 200.0);
         rt.process(&l, &Input::default(), &theme, 0.0);
         assert!(rt.scroll[&id].target >= 100.0, "{:?}", rt.scroll[&id]);
+    }
+
+    #[test]
+    fn closing_a_dialog_returns_the_focus_to_its_opener_not_a_sibling_scope() {
+        let theme = Theme::default();
+        let view = |open: bool| -> Element<Msg> {
+            let left =
+                column([button("l0").on_press(Msg::Press(0)), button("l1").on_press(Msg::Press(1))]).focus_scope();
+            let right = column([button("r0").on_press(Msg::Press(2))]).focus_scope();
+            let d = open.then(|| crate::shell::dialog("d", "").action("ok", Msg::Press(9)).into());
+            crate::shell::page("p").body(row([left, right]).gap(40.0)).overlay(d).into()
+        };
+        let mut rt = Runtime::new();
+        let closed = view(false);
+        let l = lay(&closed, 1280.0, 720.0);
+        // Visit the right scope, come back left and down to l1.
+        rt.process(
+            &l,
+            &input(&[Action::Move(Dir::Right), Action::Move(Dir::Left), Action::Move(Dir::Down)]),
+            &theme,
+            0.0,
+        );
+        let opener = rt.focus;
+        let open = view(true);
+        let l = lay(&open, 1280.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        let l = lay(&closed, 1280.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert_eq!(rt.focus, opener);
+    }
+
+    #[test]
+    fn a_long_dialog_keeps_its_actions_on_screen() {
+        let body = "A very long paragraph. ".repeat(200);
+        let el: Element<Msg> = crate::shell::page("p")
+            .overlay(Some(crate::shell::dialog("d", body).action("ok", Msg::Press(9)).into()))
+            .into();
+        let l = lay(&el, 1280.0, 720.0);
+        let ok =
+            l.nodes.iter().find(|n| matches!(&n.el.widget, Widget::Button { label, .. } if label == "ok")).unwrap();
+        assert!(ok.rect.y >= 0.0 && ok.rect.bottom() <= 720.0, "{:?}", ok.rect);
+        assert!(l.scrolls.values().any(|s| s.max_offset() > 0.0), "the body scrolls");
     }
 
     #[test]
