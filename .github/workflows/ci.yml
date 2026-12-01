@@ -74,7 +74,12 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             build-essential cmake libclang-dev libgl1-mesa-dev libx11-dev libxcursor-dev \
-            libxi-dev libxinerama-dev libxrandr-dev libasound2-dev
+            libxi-dev libxinerama-dev libxrandr-dev libasound2-dev squashfs-tools uidmap
+          # Bazel builds the runtime in a user namespace, which Ubuntu restricts by default.
+          if ! unshare --user --mount --map-root-user true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            unshare --user --mount --map-root-user true
+          fi
           rustup component add rustfmt clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
