@@ -7,7 +7,7 @@ Gizlet-style user interfaces for Rust and [raylib](https://www.raylib.com/). App
 - **The launcher's look.** Colors, type, shapes, the focus ring and its pulse, the hint bar and the interface sounds come from Gizlet OS's launcher. The design tokens follow Material's: color roles, a type scale, shape and elevation levels, state layers, motion, and a `compact` (gamepad) and `comfortable` (touch) density.
 - **Quiet when still.** Once input stops and animations settle, rayui stops redrawing and only polls the controls. This matters on the software-rendered handhelds.
 
-Try the [gallery](https://gizlet.github.io/rayui/) in a browser. It is also published in the Gizlet Store as [rayui gallery](https://github.com/gizlet/rayui-gallery).
+Try the [gallery](https://rayui.gizlet.io/) in a browser. It is also published in the Gizlet Store as [rayui gallery](https://github.com/gizlet/rayui-gallery).
 
 ## Using it
 
