@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rayui gallery</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #121418; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+    #loading { position: fixed; inset: 0; display: grid; place-items: center; color: #a4abb8;
+      font: 18px system-ui, sans-serif; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="loading">Loading rayui gallery…</div>
+  <script>
+    var Module = {
+      canvas: document.getElementById('canvas'),
+      onRuntimeInitialized: function () {
+        document.getElementById('loading').remove();
+        Module.canvas.focus();
+      },
+      print: function (t) { console.log(t); },
+      printErr: function (t) { console.warn(t); },
+    };
+    document.addEventListener('pointerdown', function () { Module.canvas.focus(); });
+  </script>
+  <script src="gallery.js"></script>
+</body>
+</html>

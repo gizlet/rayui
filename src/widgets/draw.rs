@@ -1,0 +1,465 @@
+//! How each widget looks, after Gizlet's launcher.
+
+use super::line_height;
+use crate::element::{Align, ButtonStyle, KeyFace, Trailing, Widget};
+use crate::geom::Rect;
+use crate::icons::{self, Icon};
+use crate::paint::Painter;
+use crate::platform::fonts::Weight;
+use crate::platform::status::Status;
+use crate::shell::Hint;
+use crate::theme::{alpha, mix, rgb, States, Type};
+use raylib_sys::Color;
+
+/// What a widget needs besides its rectangle.
+pub(crate) struct DrawCx<'a> {
+    pub states: States,
+    /// The widget's animated value: a switch's knob (0–1), the selected tab.
+    pub anim: f32,
+    pub status: &'a Status,
+    pub hints: &'a [Hint],
+    pub swap_ab: bool,
+}
+
+fn disabled(p: &Painter, c: Color, s: &States) -> Color {
+    if s.disabled {
+        alpha(c, p.theme.states.disabled)
+    } else {
+        c
+    }
+}
+
+/// The overlay for hovered and pressed states, in `on` (the content color).
+fn state_layer(p: &Painter, r: Rect, radius: f32, on: Color, s: &States) {
+    let o = p.theme.states.opacity(&States { focused: false, ..*s });
+    if o > 0.0 {
+        p.rect(r.x, r.y, r.w, r.h, radius, alpha(on, o));
+    }
+}
+
+fn background_hole(p: &Painter) -> Color {
+    let c = p.colors();
+    mix(c.background_top, c.background_bottom, 0.5)
+}
+
+pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
+    let c = p.colors();
+    let s = &cx.states;
+    match w {
+        Widget::None => {}
+        Widget::Background => {
+            p.gradient_v(r.x, r.y, r.w, r.h, c.background_top, c.background_bottom);
+            // A faint glow keeps large dark areas from looking flat.
+            let glow = alpha(c.primary, if c.dark { 0.09 } else { 0.1 });
+            p.circle_gradient(r.cx(), r.y - r.h * 0.15, r.h.max(r.w * 0.6) * 0.95, glow, alpha(c.primary, 0.0));
+        }
+        Widget::Surface { color, role, radius, elevation, border } => {
+            let sh = p.theme.elevation.level(*elevation);
+            p.shadow(r.x, r.y, r.w, r.h, *radius, sh.spread, sh.strength);
+            p.rect(r.x, r.y, r.w, r.h, *radius, color.unwrap_or(c.role(*role)));
+            if *border {
+                p.outline(r.x, r.y, r.w, r.h, *radius, 1.5, alpha(c.outline, 0.8));
+            }
+        }
+        Widget::Scrim => p.rect(r.x, r.y, r.w, r.h, 0.0, c.scrim),
+        Widget::Text { text, style, size, role, color, wrap, align } => {
+            let st = size.unwrap_or(p.theme.text(*style));
+            let col = disabled(p, color.unwrap_or(c.role(*role)), s);
+            let lh = st.size * st.line;
+            let lines = if *wrap {
+                p.wrap(text, r.w + 0.5, st.size, st.weight)
+            } else {
+                vec![p.fit(text, r.w + 0.5, st.size, st.weight)]
+            };
+            for (i, line) in lines.iter().enumerate() {
+                let cy = r.y + lh * (i as f32 + 0.5);
+                match align {
+                    Align::Start => p.text_mid(line, r.x, cy, st.size, st.weight, col),
+                    Align::Center => p.text_center(line, r.cx(), cy, st.size, st.weight, col),
+                    Align::End => p.text_right(line, r.right(), cy, st.size, st.weight, col),
+                };
+            }
+        }
+        Widget::Icon { icon, size, role, color } => {
+            let col = disabled(p, color.unwrap_or(c.role(*role)), s);
+            icon.draw(p, r.cx(), r.cy(), *size, col, background_hole(p));
+        }
+        Widget::Button { label, icon, style } => button(p, r, label, *icon, *style, s),
+        Widget::ListRow { label, detail, icon, trailing, accent } => {
+            list_row(p, r, label, detail.as_deref(), *icon, trailing, accent.map(|a| c.role(a)), cx)
+        }
+        Widget::Section(label) => {
+            let st = p.theme.text(Type::Label);
+            let pad = p.theme.density.padding * 0.2;
+            p.text_mid(label, r.x + pad, r.bottom() - st.size * 1.1, st.size, Weight::Bold, c.on_surface_variant);
+        }
+        Widget::Switch(_) => {
+            let (sw, sh) = (60.0, 34.0);
+            let x = r.cx() - sw / 2.0;
+            if s.focused {
+                p.focus_ring(x, r.cy() - sh / 2.0, sw, sh, sh / 2.0, s.pop);
+            }
+            switch(p, x, r.cy(), cx.anim, s);
+        }
+        Widget::Slider { value } => slider(p, r.x + 14.0, r.cy(), r.w - 28.0, *value, s),
+        Widget::Progress { value, role } => {
+            let h = r.h.min(14.0);
+            p.rect(r.x, r.cy() - h / 2.0, r.w, h, h / 2.0, alpha(c.outline, 0.9));
+            p.rect(r.x, r.cy() - h / 2.0, (r.w * value).max(h), h, h / 2.0, c.role(*role));
+        }
+        Widget::Spinner => icons::spinner(p, r.cx(), r.cy(), r.w.min(r.h) * 0.4, 4.0, c.primary),
+        Widget::Tile { title, subtitle, color, icon, badge } => {
+            tile(p, r, title, subtitle.as_deref(), *color, *icon, badge.as_deref(), s)
+        }
+        Widget::TabBar => p.rect(r.x, r.y, r.w, r.h, r.h / 2.0, alpha(c.surface_variant, 0.7)),
+        Widget::Tab { label, .. } => tab(p, r, label, cx.anim, s),
+        Widget::Swatch { color, label, detail } => {
+            let radius = p.theme.shape.medium;
+            let block = 74.0;
+            p.shadow(r.x, r.y, r.w, block, radius, 4.0, 0.4);
+            p.rect(r.x, r.y, r.w, block, radius, *color);
+            p.outline(r.x, r.y, r.w, block, radius, 1.5, alpha(c.outline, 0.7));
+            let lh = line_height(&p.theme, Type::BodyStrong);
+            let st = p.theme.text(Type::BodyStrong);
+            let name = p.fit(label, r.w, st.size, st.weight);
+            p.text_mid(&name, r.x + 2.0, r.y + block + lh * 0.55, st.size, st.weight, c.on_surface);
+            let cap = p.theme.text(Type::Caption);
+            let detail = p.fit(detail, r.w, cap.size, cap.weight);
+            p.text_mid(&detail, r.x + 2.0, r.y + block + lh * 1.45, cap.size, cap.weight, c.on_surface_variant);
+        }
+        Widget::Divider => p.rect(r.x, r.cy() - 0.75, r.w, 1.5, 0.0, mix(c.outline, c.background_bottom, 0.2)),
+        Widget::Key { face, accent, active } => key(p, r, face, *accent, *active, s),
+        Widget::Field { text, placeholder, masked, cursor } => {
+            let radius = p.theme.shape.medium;
+            p.rect(r.x, r.y, r.w, r.h, radius, c.surface_variant);
+            if s.focused {
+                p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
+            }
+            let st = p.theme.text(Type::Body);
+            let pad = p.theme.density.padding;
+            let shown = if *masked { "•".repeat(text.chars().count()) } else { text.clone() };
+            let tw = if shown.is_empty() {
+                p.text_mid(placeholder, r.x + pad, r.cy(), st.size, st.weight, c.faint);
+                0.0
+            } else {
+                // The end of long text stays in view, where the typing happens.
+                let mut visible = shown.clone();
+                while p.measure(&visible, st.size, st.weight) > r.w - pad * 2.0 - 6.0 && !visible.is_empty() {
+                    visible.remove(0);
+                }
+                p.text_mid(&visible, r.x + pad, r.cy(), st.size, st.weight, c.on_surface)
+            };
+            if *cursor && (p.time * 2.0) as i64 % 2 == 0 {
+                p.rect(r.x + pad + tw + 2.0, r.cy() - st.size * 0.6, 2.5, st.size * 1.2, 1.0, c.primary);
+            }
+        }
+        Widget::Toast(t) => {
+            let radius = r.h / 2.0;
+            p.shadow(r.x, r.y, r.w, r.h, radius, 14.0, 1.0);
+            p.rect(r.x, r.y, r.w, r.h, radius, c.surface_variant);
+            p.circle(r.x + r.h / 2.0 + 4.0, r.cy(), 6.0, c.primary);
+            let st = p.theme.text(Type::Body);
+            p.text_mid(t, r.x + r.h / 2.0 + 22.0, r.cy(), st.size, st.weight, c.on_surface);
+        }
+        Widget::StatusBar => status_bar(p, r, cx.status),
+        Widget::HintBar => hint_bar(p, r, cx),
+        Widget::Custom(f) => f(p, r, s),
+    }
+}
+
+fn button(p: &mut Painter, r: Rect, label: &str, icon: Option<Icon>, style: ButtonStyle, s: &States) {
+    let c = p.colors();
+    let radius = r.h / 2.0;
+    let (bg, fg) = match style {
+        ButtonStyle::Filled => (Some(c.primary), c.on_primary),
+        ButtonStyle::Tonal => (Some(c.surface_variant), c.on_surface),
+        ButtonStyle::Outlined | ButtonStyle::Text => (None, c.primary),
+        ButtonStyle::Danger => (Some(c.error), rgb(0xffffff)),
+    };
+    if s.focused {
+        p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
+    }
+    if let Some(bg) = bg {
+        if style != ButtonStyle::Tonal {
+            p.shadow(r.x, r.y, r.w, r.h, radius, 4.0, 0.35);
+        }
+        p.rect(r.x, r.y, r.w, r.h, radius, disabled(p, bg, s));
+    }
+    if style == ButtonStyle::Outlined {
+        p.outline(r.x, r.y, r.w, r.h, radius, 2.0, disabled(p, alpha(c.outline, 1.0), s));
+    }
+    state_layer(p, r, radius, fg, s);
+    let fg = disabled(p, fg, s);
+    let st = p.theme.text(Type::Label);
+    let lw = p.measure(label, st.size, st.weight);
+    let iw = if icon.is_some() { st.size + 10.0 } else { 0.0 };
+    let x = r.cx() - (lw + iw) / 2.0;
+    if let Some(i) = icon {
+        i.draw(p, x + st.size / 2.0, r.cy(), st.size * 1.1, fg, bg.unwrap_or(background_hole(p)));
+    }
+    let label = p.fit(label, r.w - 20.0, st.size, st.weight);
+    p.text_mid(&label, x + iw, r.cy(), st.size, st.weight, fg);
+}
+
+fn switch(p: &Painter, x: f32, cy: f32, t: f32, s: &States) {
+    let c = p.colors();
+    let (w, h) = (60.0, 34.0);
+    let off = mix(c.outline, c.on_surface_variant, 0.35);
+    p.rect(x, cy - h / 2.0, w, h, h / 2.0, disabled(p, mix(off, c.primary, t), s));
+    let kx = x + h / 2.0 + (w - h) * t;
+    p.circle(kx, cy, h / 2.0 - 4.0, disabled(p, rgb(0xffffff), s));
+}
+
+fn slider(p: &mut Painter, x: f32, cy: f32, w: f32, v: f32, s: &States) {
+    let c = p.colors();
+    p.rect(x, cy - 4.0, w, 8.0, 4.0, alpha(c.outline, 0.9));
+    p.rect(x, cy - 4.0, w * v, 8.0, 4.0, disabled(p, c.primary, s));
+    let kx = x + w * v;
+    if s.focused || s.pressed {
+        p.circle(kx, cy, 22.0, alpha(p.focus_color(), 0.2));
+    }
+    let knob = if s.focused { p.focus_color() } else { c.on_surface };
+    p.circle(kx, cy, if s.focused || s.pressed { 14.0 } else { 11.0 }, disabled(p, knob, s));
+    p.circle(kx, cy, 5.0, c.surface_variant);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_row(
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    detail: Option<&str>,
+    icon: Option<Icon>,
+    trailing: &Trailing,
+    accent: Option<Color>,
+    cx: &DrawCx,
+) {
+    let c = p.colors();
+    let s = &cx.states;
+    let d = p.theme.density;
+    let radius = p.theme.shape.medium;
+    if s.focused {
+        p.rect(r.x, r.y + 3.0, r.w, r.h - 6.0, radius, c.surface_variant);
+        p.focus_ring(r.x + 6.0, r.y + 9.0, r.w - 12.0, r.h - 18.0, 8.0, s.pop * 0.5 - 3.0);
+    } else if s.hovered || s.pressed {
+        p.rect(r.x, r.y + 3.0, r.w, r.h - 6.0, radius, alpha(c.surface_variant, if s.pressed { 1.0 } else { 0.7 }));
+    } else {
+        p.rect(r.x + d.padding, r.bottom() - 1.0, r.w - d.padding * 2.0, 1.0, 0.0, alpha(c.outline, 0.6));
+    }
+    let hole = if s.focused || s.hovered { c.surface_variant } else { background_hole(p) };
+    let cy = r.cy();
+    let mut lx = r.x + d.padding;
+    if let Some(i) = icon {
+        i.draw(p, lx + 14.0, cy, 28.0, disabled(p, accent.unwrap_or(c.on_surface), s), hole);
+        lx += 46.0;
+    }
+    let right = r.right() - d.padding;
+    let body = p.theme.text(Type::Body);
+    let cap = p.theme.text(Type::Caption);
+    let text_c = disabled(p, accent.unwrap_or(c.on_surface), s);
+    // The trailing control's width, so the label stops short of it.
+    let tw = match trailing {
+        Trailing::None => 0.0,
+        Trailing::Chevron | Trailing::Check(_) | Trailing::Spinner => 40.0,
+        Trailing::Switch(_) => 76.0,
+        Trailing::Slider(..) => (r.w * 0.42).min(340.0) + 90.0,
+        Trailing::Value(v) | Trailing::Choice(v) => p.measure(v, body.size, Weight::Bold).min(r.w * 0.45) + 50.0,
+    };
+    let label_w = (right - lx - tw).max(40.0);
+    let (label_cy, detail_cy) = match detail {
+        Some(_) => (cy - cap.size * 0.62, cy + body.size * 0.62),
+        None => (cy, cy),
+    };
+    let label = p.fit(label, label_w, body.size, body.weight);
+    p.text_mid(&label, lx, label_cy, body.size, body.weight, text_c);
+    if let Some(dt) = detail {
+        let dt = p.fit(dt, label_w, cap.size, cap.weight);
+        p.text_mid(&dt, lx, detail_cy, cap.size, cap.weight, disabled(p, c.on_surface_variant, s));
+    }
+    match trailing {
+        Trailing::None => {}
+        Trailing::Chevron => icons::chevron(p, right - 8.0, cy, 22.0, true, alpha(c.on_surface_variant, 0.8)),
+        Trailing::Value(v) => {
+            let v = p.fit(v, r.w * 0.45, body.size, body.weight);
+            p.text_right(&v, right, cy, body.size, body.weight, disabled(p, c.on_surface_variant, s));
+        }
+        Trailing::Switch(_) => switch(p, right - 60.0, cy, cx.anim, s),
+        Trailing::Slider(v, text) => {
+            let bw = (r.w * 0.42).min(340.0);
+            let bx = right - bw;
+            if let Some(t) = text {
+                p.text_right(t, bx - 22.0, cy, cap.size + 2.0, Weight::Regular, c.on_surface_variant);
+            }
+            slider(p, bx, cy, bw - 12.0, *v, s);
+        }
+        Trailing::Choice(v) => {
+            let vw = p.measure(v, body.size, Weight::Bold);
+            p.text_mid(v, right - 22.0 - vw, cy, body.size, Weight::Bold, disabled(p, c.primary, s));
+            if s.focused || s.hovered {
+                icons::chevron(p, right - vw - 40.0, cy, 18.0, false, c.on_surface_variant);
+                icons::chevron(p, right - 6.0, cy, 18.0, true, c.on_surface_variant);
+            }
+        }
+        Trailing::Check(on) => {
+            if *on {
+                icons::check(p, right - 12.0, cy, 24.0, disabled(p, c.primary, s));
+            }
+        }
+        Trailing::Spinner => icons::spinner(p, right - 12.0, cy, 11.0, 3.0, c.primary),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tile(
+    p: &mut Painter,
+    r: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    color: Color,
+    icon: Option<Icon>,
+    badge: Option<&str>,
+    s: &States,
+) {
+    let c = p.colors();
+    let radius = p.theme.shape.large;
+    let grow = s.pop * 3.0 + if s.focused { 3.0 } else { 0.0 };
+    let r = r.grow(grow);
+    if s.focused {
+        p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
+    }
+    p.shadow(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7);
+    p.rect(r.x, r.y, r.w, r.h, radius, if s.hovered || s.focused { c.surface_variant } else { c.surface });
+    let art_h = r.w * 0.56;
+    p.rect(r.x, r.y, r.w, art_h, radius, disabled(p, color, s));
+    // Square off the art's lower corners where it meets the text.
+    p.rect(r.x, r.y + art_h - radius, r.w, radius, 0.0, disabled(p, color, s));
+    let glow = alpha(rgb(0xffffff), 0.12);
+    p.circle_gradient(r.x + r.w * 0.8, r.y + art_h * 0.1, art_h * 0.8, glow, alpha(rgb(0xffffff), 0.0));
+    if let Some(i) = icon {
+        i.draw(p, r.cx(), r.y + art_h / 2.0, art_h * 0.42, alpha(rgb(0xffffff), 0.92), color);
+    }
+    if let Some(b) = badge {
+        let st = p.theme.text(Type::Caption);
+        let bw = p.measure(b, st.size, Weight::Bold) + 20.0;
+        let (bx, by) = (r.right() - bw - 10.0, r.y + 10.0);
+        p.rect(bx, by, bw, st.size + 12.0, (st.size + 12.0) / 2.0, alpha(rgb(0x000000), 0.45));
+        p.text_center(b, bx + bw / 2.0, by + (st.size + 12.0) / 2.0, st.size, Weight::Bold, rgb(0xffffff));
+    }
+    state_layer(p, r, radius, c.on_surface, &States { hovered: false, ..*s });
+    let pad = 14.0;
+    let bs = p.theme.text(Type::BodyStrong);
+    let lh = line_height(&p.theme, Type::BodyStrong);
+    let t = p.fit(title, r.w - pad * 2.0, bs.size, bs.weight);
+    let ty = r.y + art_h + 12.0 + lh / 2.0;
+    p.text_mid(&t, r.x + pad, ty, bs.size, bs.weight, disabled(p, c.on_surface, s));
+    if let Some(sub) = subtitle {
+        let cap = p.theme.text(Type::Caption);
+        let sub = p.fit(sub, r.w - pad * 2.0, cap.size, cap.weight);
+        p.text_mid(&sub, r.x + pad, ty + lh * 0.95, cap.size, cap.weight, c.on_surface_variant);
+    }
+}
+
+/// One tab; `on` (0–1) fades its highlight in as it becomes the selected one.
+fn tab(p: &mut Painter, r: Rect, label: &str, on: f32, s: &States) {
+    let c = p.colors();
+    let radius = r.h / 2.0;
+    p.rect(r.x, r.y, r.w, r.h, radius, alpha(c.primary, on));
+    if on < 0.5 {
+        state_layer(p, r, radius, c.on_surface, s);
+    }
+    let st = p.theme.text(Type::Label);
+    let col = mix(c.on_surface_variant, c.on_primary, on);
+    let l = p.fit(label, r.w - 12.0, st.size, st.weight);
+    p.text_center(&l, r.cx(), r.cy(), st.size, st.weight, disabled(p, col, s));
+}
+
+fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    let c = p.colors();
+    let radius = p.theme.shape.medium - 2.0;
+    let bg = if s.focused {
+        p.focus_color()
+    } else if accent {
+        alpha(c.primary, 0.85)
+    } else if matches!(face, KeyFace::Icon(_)) {
+        c.surface_variant
+    } else if c.dark {
+        alpha(rgb(0xffffff), 0.08)
+    } else {
+        rgb(0xe9ecf1)
+    };
+    let fg = if s.focused || accent {
+        c.on_primary
+    } else if active {
+        c.primary
+    } else {
+        c.on_surface
+    };
+    p.rect(r.x, r.y, r.w, r.h, radius, bg);
+    state_layer(p, r, radius, c.on_surface, s);
+    match face {
+        KeyFace::Text(t) => {
+            let size = if t.chars().count() == 1 { 28.0 } else { 22.0 };
+            let weight = if t.chars().count() == 1 { Weight::Regular } else { Weight::Bold };
+            p.text_center(t, r.cx(), r.cy(), size, weight, fg);
+        }
+        KeyFace::Icon(i) => i.draw(p, r.cx(), r.cy(), 28.0, fg, bg),
+    }
+}
+
+fn status_bar(p: &mut Painter, r: Rect, status: &Status) {
+    let c = p.colors();
+    let cy = r.cy();
+    let mut x = r.right();
+    if let Some(b) = &status.battery {
+        let h = 18.0;
+        x -= h * 2.0 + 6.0;
+        let fill = if b.charging {
+            c.success
+        } else if b.percent <= 15 {
+            c.error
+        } else {
+            c.on_surface
+        };
+        icons::battery(p, x, cy, h, b.percent, b.charging, c.on_surface, fill);
+        let label = format!("{}%", b.percent);
+        x -= p.measure(&label, 22.0, Weight::Regular) + 10.0;
+        p.text_mid(&label, x, cy, 22.0, Weight::Regular, c.on_surface_variant);
+        x -= 24.0;
+    }
+    let time = status.time_text();
+    x -= p.measure(&time, 28.0, Weight::Display);
+    p.text_mid(&time, x, cy, 28.0, Weight::Display, c.on_surface);
+}
+
+fn hint_bar(p: &mut Painter, r: Rect, cx: &DrawCx) {
+    let c = p.colors();
+    let margin = p.theme.density.margin;
+    p.rect(r.x + margin * 0.5, r.y, r.w - margin, 1.5, 0.0, mix(c.outline, c.background_bottom, 0.2));
+    let cy = r.cy();
+    let hole = background_hole(p);
+    icons::gamepad(p, r.x + margin + 18.0, cy, 34.0, c.on_surface_variant, hole);
+    if cx.status.gamepads > 0 {
+        let n = format!("× {}", cx.status.gamepads);
+        p.text_mid(&n, r.x + margin + 44.0, cy, 21.0, Weight::Regular, c.on_surface_variant);
+    }
+    let (size, radius) = (23.0, 14.0);
+    let mut x = r.right() - margin;
+    let left_limit = r.x + margin + 110.0;
+    for h in cx.hints.iter().rev() {
+        let g = h.glyph.text(cx.swap_ab);
+        let lw = p.measure(&h.label, size, Weight::Regular);
+        let gw = if g.chars().count() == 1 { radius * 2.0 } else { icons::pill_width(p, g, radius * 2.0) };
+        if x - lw - 8.0 - gw < left_limit {
+            break;
+        }
+        x -= lw;
+        p.text_mid(&h.label, x, cy, size, Weight::Regular, c.on_surface);
+        x -= 8.0;
+        if g.chars().count() == 1 {
+            icons::button_glyph(p, g, x - radius, cy, radius, c.on_surface, hole);
+        } else {
+            icons::pill_glyph(p, g, x - gw / 2.0, cy, radius * 2.0, c.on_surface, hole);
+        }
+        x -= gw + 28.0;
+    }
+}

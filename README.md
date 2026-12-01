@@ -1,0 +1,122 @@
+# rayui
+
+Gizlet-style user interfaces for Rust and [raylib](https://www.raylib.com/). Apps describe their screens declaratively, and rayui lays them out, moves the focus, draws them and turns the controls into messages. The same app runs on a Gizlet OS handheld, a desktop window and a browser.
+
+- **Gamepad first, pointer ready.** Components see semantic actions (`Move`, `Activate`, `Back`, `Adjust`, `Page`) and pointer events (`Down`, `Move`, `Up` with an id), never buttons. The A/B swap Gizlet OS asks for (`GIZLET_SWAP_AB=1`) is applied before anything sees a press. The mouse works today, and touch screens can be added later as more pointers.
+- **One layout for every screen.** Everything is laid out in logical units: the screen's short side is 720 units and its long side at least 960. A 640×480 handheld, a 1280×720 window, a portrait panel and a 4K monitor all get the same layout at their own scale.
+- **The launcher's look.** Colors, type, shapes, the focus ring and its pulse, the hint bar and the interface sounds come from Gizlet OS's launcher. The design tokens follow Material's: color roles, a type scale, shape and elevation levels, state layers, motion, and a `compact` (gamepad) and `comfortable` (touch) density.
+- **Quiet when still.** Once input stops and animations settle, rayui stops redrawing and only polls the controls. This matters on the software-rendered handhelds.
+
+Try the [gallery](https://gizlet.github.io/rayui/) in a browser. It is also published in the Gizlet Store as [rayui gallery](https://github.com/gizlet/rayui-gallery).
+
+## Using it
+
+rayui is not on crates.io. Depend on a release tag:
+
+```toml
+[dependencies]
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.1.0" }
+
+[features]
+# Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
+gizlet-os = ["rayui/gizlet-os"]
+```
+
+```rust
+use rayui::prelude::*;
+
+#[derive(Default)]
+struct Counter {
+    n: i32,
+}
+
+#[derive(Clone)]
+enum Msg {
+    Add(i32),
+}
+
+impl App for Counter {
+    type Msg = Msg;
+
+    fn view(&self) -> Element<Msg> {
+        page("Counter")
+            .body(
+                column([
+                    text(self.n.to_string()).style(Type::Display),
+                    row([button("-1").on_press(Msg::Add(-1)), button("+1").on_press(Msg::Add(1))]).gap(16.0),
+                ])
+                .gap(24.0)
+                .center()
+                .fill(),
+            )
+            .into()
+    }
+
+    fn update(&mut self, msg: Msg, _cx: &mut Cx) {
+        match msg {
+            Msg::Add(d) => self.n += d,
+        }
+    }
+}
+
+fn main() {
+    rayui::run(Counter::default());
+}
+```
+
+[`examples/gallery`](examples/gallery/main.rs) uses every component.
+
+## How it works
+
+Each frame:
+
+1. **View.** `App::view` builds an element tree from the app's state. Nothing is diffed or kept; the tree is rebuilt every frame, which costs little at handheld sizes.
+2. **Layout.** Each element is measured, then placed: flex rows and columns that share free space by weight, grids of equal cells, stacks, and scrolling containers. The result is a flat list of rectangles.
+3. **Input.** The focus moves to the nearest focusable element in the pressed direction, so pages need no focus order. A pointer acts on the topmost interactive element under it. Messages go to `App::update`, and the tree is built again when the state changes.
+4. **Draw.** Each element is drawn in its states: hovered, focused, pressed or disabled. The focus ring shows only while the user drives the app with buttons; the mouse hides it, and the next button press shows it again.
+
+What lasts between frames is kept by the runtime under each element's id: the focus, scroll positions and velocities, and animated values. An id comes from the element's place in the tree, or from `Element::key` when siblings can move. A page, dialog or keyboard remembers where its focus was and returns to it.
+
+Hints are read from the handlers: the hint bar shows what the focused element and the elements around it do with each button, so it always matches what the buttons do.
+
+| Module | Holds |
+| --- | --- |
+| [`app`](src/app.rs) | `App`, `run`, the frame loop on desktops, Gizlet OS and the web, and scripted input for screenshots |
+| [`element`](src/element.rs) | `Element`, sizes, containers, handlers |
+| [`widgets`](src/widgets/mod.rs) | Builders: `row`, `column`, `grid`, `stack`, `text`, `button`, `list_row`, `switch`, `slider`, `progress`, `tile`, `tabs`, `card`, `field` and more; [`draw.rs`](src/widgets/draw.rs) draws them |
+| [`shell`](src/shell.rs) | `page` (title, status, tabs, body, hint bar), `dialog`, `toast`, the `Nav` page stack, and the shell's strings in English and Chinese |
+| [`keyboard`](src/keyboard.rs) | The on-screen keyboard |
+| [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
+| [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
+| [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units, text fitting and wrapping, vector icons |
+| [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases with CJK, interface sounds, the clock and battery |
+
+## Running the gallery
+
+```sh
+cargo run --example gallery
+```
+
+Keys: arrows move, Enter or Space selects, Escape or Backspace goes back, Q and E switch tabs, Tab (or I) is X, U is Y and `=` is Start. A gamepad and the mouse work too.
+
+| Variable | Effect |
+| --- | --- |
+| `RAYUI_WINDOW=640x480` | Window size (`GIZLET_WINDOW` too); 1280x720 by default |
+| `GIZLET_FULLSCREEN=1` | Borderless full screen |
+| `GIZLET_SWAP_AB=1` | Swap A and B on controllers |
+| `GIZLET_LANG=zh-CN` | The shell's language |
+| `RAYUI_SCRIPT=down,a,shot:out.png,quit` | Scripted input: actions, `wait:N` frames, `shot:PATH` and `quit` |
+
+## Building
+
+| Target | Command |
+| --- | --- |
+| Desktop | `cargo build` (raylib-sys builds raylib; on Linux it needs the X11 and GL development packages) |
+| Gizlet OS | `GIZLET_RAYLIB_LIB=<dir with libraylib.so> cargo build --release --target aarch64-unknown-linux-gnu --features gizlet-os`. [rayui-gallery](https://github.com/gizlet/rayui-gallery) shows the full packaging. |
+| Web | `scripts/web.sh` builds the gallery with emscripten into `web/dist` |
+
+`cargo test` runs the layout, focus, hit testing, input and runtime tests without a window.
+
+## License
+
+MIT. The fonts in [`fonts/`](fonts) are Inter and Space Grotesk (SIL Open Font License) and Droid Sans Fallback (Apache 2.0); their licenses are beside them. Apps that ship rayui ship these fonts.

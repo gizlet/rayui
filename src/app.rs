@@ -1,0 +1,424 @@
+//! Running an app: the window, the frame loop, and what an app provides.
+//!
+//! An app is its state plus [`App::view`], which turns the state into an
+//! element tree each frame, and [`App::update`], which applies the messages
+//! the elements send. [`run`] drives it on every platform: a loop on
+//! desktops and Gizlet OS, the browser's animation frames on the web.
+//!
+//! A still screen is not redrawn: once input stops and animations settle,
+//! frames only poll the controls (and redraw once a second for the clock),
+//! which matters on the software-rendered handhelds.
+
+use crate::element::Element;
+use crate::geom::Rect;
+use crate::layout::{layout, LayoutCx};
+use crate::paint::Painter;
+use crate::platform::fonts::Fonts;
+use crate::platform::input::{Action, Controls, Input};
+use crate::platform::sound::{Player, Sfx};
+use crate::platform::status::Status;
+use crate::runtime::{apply_density, Runtime};
+use crate::shell::Strings;
+use crate::theme::Theme;
+use raylib_sys::{self as ffi, ConfigFlags as F};
+
+/// Without a window system: raylib's DRM platform on the whole panel.
+pub const KMS: bool = cfg!(feature = "gizlet-os");
+const FPS: i32 = 60;
+/// The focus pulses this long after the last input, then fades out.
+const PULSE_FOR: f64 = 3.0;
+const PULSE_FADE: f32 = 1.0;
+/// A still screen is redrawn this often, for the clock.
+const STILL_REDRAW: f64 = 1.0;
+const STATUS_EVERY: f64 = 5.0;
+
+pub trait App: 'static {
+    type Msg: Clone + 'static;
+
+    /// The interface for the current state.
+    fn view(&self) -> Element<Self::Msg>;
+
+    /// Applies a message an element sent.
+    fn update(&mut self, msg: Self::Msg, cx: &mut Cx);
+
+    /// Colors, type, density and motion; read every frame, so a change applies at once.
+    fn theme(&self) -> Theme {
+        Theme::default()
+    }
+
+    fn title(&self) -> String {
+        "rayui".into()
+    }
+
+    /// Called every frame before `view`, for timers and background work.
+    /// Return true when the state changed and the screen should be redrawn.
+    fn tick(&mut self, _cx: &mut Cx) -> bool {
+        false
+    }
+
+    /// Whether interface sounds play.
+    fn sounds(&self) -> bool {
+        true
+    }
+
+    /// Text to rasterize before the first frame, such as every string in the
+    /// current language, so the first frames need no atlas rebuild.
+    fn seed_text(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+thread_local! {
+    static VIEWPORT: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1280.0, 720.0)) };
+}
+
+/// The screen's size in logical units, for views that adapt to it: the short
+/// side is 720 and the long side at least 960.
+pub fn viewport() -> (f32, f32) {
+    VIEWPORT.with(|v| v.get())
+}
+
+/// What `update` and `tick` can ask of the runtime.
+pub struct Cx {
+    /// Seconds since start.
+    pub now: f64,
+    pub strings: Strings,
+    quit: bool,
+    sounds: Vec<Sfx>,
+}
+
+impl Cx {
+    /// Leaves the app after this frame.
+    pub fn quit(&mut self) {
+        self.quit = true;
+    }
+
+    pub fn play(&mut self, sfx: Sfx) {
+        self.sounds.push(sfx);
+    }
+}
+
+/// Window options, read from the environment by [`run`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    /// `RAYUI_WINDOW` or `GIZLET_WINDOW`: `WIDTHxHEIGHT`, 1280x720 by default.
+    pub size: (i32, i32),
+    /// `GIZLET_FULLSCREEN=1`.
+    pub fullscreen: bool,
+    /// `RAYUI_SCRIPT`: scripted input, see [`Script`].
+    pub script: Option<String>,
+}
+
+impl Options {
+    pub fn from_env() -> Options {
+        let size = ["RAYUI_WINDOW", "GIZLET_WINDOW"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok())
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+            })
+            .unwrap_or((1280, 720));
+        Options {
+            size,
+            fullscreen: std::env::var("GIZLET_FULLSCREEN").is_ok_and(|v| v == "1"),
+            script: std::env::var("RAYUI_SCRIPT").ok(),
+        }
+    }
+}
+
+/// Scripted input for screenshots and tests: comma-separated steps, one a
+/// frame after the first frames settle. A step is an action (`up`, `down`,
+/// `left`, `right`, `a`, `b`, `x`, `y`, `l`, `r`, `start`), `wait:N` frames,
+/// `shot:PATH` to save the screen as PNG, or `quit`.
+pub struct Script {
+    steps: Vec<String>,
+    at: usize,
+    wait: u32,
+}
+
+pub(crate) enum Step {
+    Shot(String),
+    Quit,
+}
+
+impl Script {
+    pub fn parse(s: &str) -> Script {
+        Script {
+            steps: s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+            at: 0,
+            wait: 30,
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.at < self.steps.len()
+    }
+
+    pub(crate) fn step(&mut self, input: &mut Input) -> Option<Step> {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return None;
+        }
+        let step = self.steps.get(self.at)?.clone();
+        self.at += 1;
+        // Give each action's effects a few frames to settle.
+        self.wait = 12;
+        let action = match step.to_ascii_lowercase().as_str() {
+            "up" => Action::Move(crate::geom::Dir::Up),
+            "down" => Action::Move(crate::geom::Dir::Down),
+            "left" => Action::Move(crate::geom::Dir::Left),
+            "right" => Action::Move(crate::geom::Dir::Right),
+            "a" => Action::Activate,
+            "b" => Action::Back,
+            "x" => Action::Secondary,
+            "y" => Action::Tertiary,
+            "l" => Action::Page(-1),
+            "r" => Action::Page(1),
+            "start" => Action::Menu,
+            "quit" => return Some(Step::Quit),
+            s => {
+                if let Some(path) = step.strip_prefix("shot:") {
+                    return Some(Step::Shot(path.to_string()));
+                }
+                if let Some(n) = s.strip_prefix("wait:").and_then(|n| n.parse().ok()) {
+                    self.wait = n;
+                }
+                return None;
+            }
+        };
+        input.actions.push(action);
+        None
+    }
+}
+
+struct Runner<A: App> {
+    app: A,
+    rt: Runtime,
+    painter: Painter,
+    controls: Controls,
+    player: Player,
+    script: Option<Script>,
+    strings: Strings,
+    status: Status,
+    status_at: f64,
+    last: f64,
+    drawn_at: Option<f64>,
+    active_at: f64,
+    text_mode: bool,
+    quit: bool,
+}
+
+/// Opens the window and runs `app` until it quits or the window closes.
+pub fn run<A: App>(app: A) {
+    let opts = Options::from_env();
+    let (w, h) = if KMS { (0, 0) } else { opts.size };
+    let mut flags = F::FLAG_VSYNC_HINT as u32;
+    if !KMS {
+        flags |= F::FLAG_MSAA_4X_HINT as u32 | F::FLAG_WINDOW_RESIZABLE as u32 | F::FLAG_WINDOW_HIGHDPI as u32;
+    }
+    let title = std::ffi::CString::new(app.title().replace('\0', "")).unwrap_or_default();
+    unsafe {
+        let level = if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_ERROR };
+        ffi::SetTraceLogLevel(level as i32);
+        ffi::SetConfigFlags(flags);
+        ffi::InitWindow(w, h, title.as_ptr());
+        if !ffi::IsWindowReady() {
+            eprintln!("rayui: the display could not be opened");
+            std::process::exit(1);
+        }
+        ffi::SetExitKey(0);
+        if !cfg!(target_os = "emscripten") {
+            ffi::SetTargetFPS(FPS);
+        }
+        if !KMS && !cfg!(target_os = "emscripten") {
+            ffi::SetWindowMinSize(320, 240);
+            if opts.fullscreen {
+                ffi::ToggleBorderlessWindowed();
+            }
+        }
+    }
+    let mut seed = app.seed_text();
+    let strings = Strings::current();
+    seed.push(format!(
+        "{}{}{}{}{}{}{}{}{}0123456789:%×←→•…",
+        strings.select,
+        strings.back,
+        strings.change,
+        strings.switch_tab,
+        strings.cancel,
+        strings.ok,
+        strings.space,
+        strings.done,
+        strings.delete
+    ));
+    let fonts = Fonts::new(seed.iter().map(String::as_str));
+    let theme = app.theme();
+    let now = unsafe { ffi::GetTime() };
+    let mut runner = Runner {
+        app,
+        rt: Runtime::new(),
+        painter: Painter::new(fonts, theme),
+        controls: Controls::default(),
+        player: Player::default(),
+        script: opts.script.as_deref().map(Script::parse),
+        strings,
+        status: Status::default(),
+        status_at: f64::NEG_INFINITY,
+        last: now,
+        drawn_at: None,
+        active_at: now,
+        text_mode: false,
+        quit: false,
+    };
+    #[cfg(target_os = "emscripten")]
+    {
+        web::run(runner);
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        while !runner.quit && !unsafe { ffi::WindowShouldClose() } {
+            if !runner.frame() {
+                unsafe { ffi::PollInputEvents() };
+                std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / FPS as f64));
+            }
+        }
+        drop(runner);
+        unsafe { ffi::CloseWindow() };
+    }
+}
+
+impl<A: App> Runner<A> {
+    /// One frame; false when nothing was drawn (the caller polls the controls).
+    fn frame(&mut self) -> bool {
+        let now = unsafe { ffi::GetTime() };
+        let dt = ((now - self.last) as f32).clamp(0.0, 0.1);
+        self.last = now;
+        let resized = self.painter.resize();
+        self.painter.begin_frame();
+        let theme = self.app.theme();
+        let themed = theme != self.painter.theme;
+        self.painter.theme = theme;
+
+        let mut input = self.controls.read(dt, now, self.text_mode, self.painter.scale);
+        let mut shot = None;
+        if let Some(script) = &mut self.script {
+            match script.step(&mut input) {
+                Some(Step::Shot(path)) => shot = Some(path),
+                Some(Step::Quit) => self.quit = true,
+                None => {}
+            }
+        }
+        if now - self.status_at >= STATUS_EVERY {
+            self.status_at = now;
+            let status = Status::read(self.controls.gamepads().len());
+            if status != self.status {
+                self.status = status;
+                self.drawn_at = None;
+            }
+        }
+        let mut cx = Cx { now, strings: self.strings, quit: false, sounds: Vec::new() };
+        let ticked = self.app.tick(&mut cx);
+
+        let screen = Rect::new(0.0, 0.0, self.painter.w, self.painter.h);
+        VIEWPORT.with(|v| v.set((screen.w, screen.h)));
+        let mut el = self.app.view();
+        apply_density(&mut el, &theme);
+        let msgs = {
+            let rt = &self.rt;
+            let offset = |id| rt.offset(id);
+            let mut lcx = LayoutCx { theme: &theme, measure: &mut self.painter, offset: &offset };
+            let l = layout(&el, screen, &mut lcx);
+            self.rt.process(&l, &input, &theme, now)
+        };
+        let changed = !msgs.is_empty();
+        for m in msgs {
+            self.app.update(m, &mut cx);
+        }
+        if changed {
+            el = self.app.view();
+            apply_density(&mut el, &theme);
+        }
+        let rt = &self.rt;
+        let offset = |id| rt.offset(id);
+        let mut lcx = LayoutCx { theme: &theme, measure: &mut self.painter, offset: &offset };
+        let l = layout(&el, screen, &mut lcx);
+        self.rt.validate_focus(&l, now);
+        let moving = self.rt.step(&l, &theme, now, dt);
+        self.text_mode = self.rt.text_mode(&l);
+
+        let sounds = self.app.sounds();
+        for sfx in self.rt.take_sounds().into_iter().chain(cx.sounds.drain(..)) {
+            if sounds {
+                self.player.play(sfx, 0.6, now);
+            }
+        }
+        self.player.tick(now);
+        if cx.quit {
+            self.quit = true;
+        }
+
+        let busy = !input.is_empty() || changed || ticked || moving || themed || resized || shot.is_some();
+        if busy || self.script.as_ref().is_some_and(Script::running) {
+            self.active_at = now;
+        }
+        let quiet = (now - self.active_at - PULSE_FOR) as f32;
+        self.painter.pulse = 1.0 - (quiet / PULSE_FADE).clamp(0.0, 1.0);
+        let stale = self.drawn_at.is_none_or(|at| now - at >= STILL_REDRAW);
+        if !busy && self.painter.pulse == 0.0 && !stale {
+            return false;
+        }
+        self.drawn_at = Some(now);
+        self.painter.time = now;
+        let hints = self.rt.hints(&l, &self.strings);
+        unsafe {
+            ffi::BeginDrawing();
+            ffi::ClearBackground(theme.colors.background_bottom);
+        }
+        self.rt.draw(&mut self.painter, &l, &self.status, &hints, self.controls.swap_ab, now);
+        unsafe { ffi::EndDrawing() };
+        if let Some(path) = shot {
+            save_screen(&path);
+        }
+        true
+    }
+}
+
+fn save_screen(path: &str) {
+    if let Ok(c) = std::ffi::CString::new(path) {
+        unsafe {
+            let image = ffi::LoadImageFromScreen();
+            ffi::ExportImage(image, c.as_ptr());
+            ffi::UnloadImage(image);
+        }
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+mod web {
+    use super::{App, Runner};
+    use std::ffi::c_void;
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn emscripten_set_main_loop_arg(
+            func: extern "C" fn(*mut c_void),
+            arg: *mut c_void,
+            fps: c_int,
+            simulate_infinite_loop: c_int,
+        );
+    }
+
+    extern "C" fn frame<A: App>(arg: *mut c_void) {
+        let runner = unsafe { &mut *(arg as *mut Runner<A>) };
+        if !runner.frame() {
+            unsafe { raylib_sys::PollInputEvents() };
+        }
+    }
+
+    /// Hands the runner to the browser, which calls it every animation frame.
+    pub(super) fn run<A: App>(runner: Runner<A>) {
+        let arg = Box::into_raw(Box::new(runner)) as *mut c_void;
+        unsafe { emscripten_set_main_loop_arg(frame::<A>, arg, 0, 1) };
+    }
+}

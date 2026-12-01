@@ -1,0 +1,445 @@
+//! The app shell: a page with its title and status at the top, its body, and
+//! the controller and button hints at the bottom; dialogs and toasts over it;
+//! and a page stack for drilling in and backing out.
+//!
+//! Hints are not written by hand: the runtime reads them from the focused
+//! element's handlers and those of its ancestors, so they always match what
+//! the buttons do.
+
+use crate::element::{Align, Element, Justify, Size, Widget};
+use crate::geom::Insets;
+use crate::icons::Icon;
+use crate::theme::{Role, Type};
+use crate::widgets::{button, column, row, spacer, stack, tabs, text};
+use std::hash::Hash;
+use std::rc::Rc;
+
+/// A button named in a hint, by what it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Activate,
+    Back,
+    Secondary,
+    Tertiary,
+    Page,
+    Adjust,
+    Menu,
+    Select,
+}
+
+impl Glyph {
+    /// The physical button's label: with A/B swapped, Activate is the B button.
+    pub fn text(self, swap_ab: bool) -> &'static str {
+        match (self, swap_ab) {
+            (Glyph::Activate, false) | (Glyph::Back, true) => "A",
+            (Glyph::Back, false) | (Glyph::Activate, true) => "B",
+            (Glyph::Secondary, _) => "X",
+            (Glyph::Tertiary, _) => "Y",
+            (Glyph::Page, _) => "L R",
+            (Glyph::Adjust, _) => "←→",
+            (Glyph::Menu, _) => "START",
+            (Glyph::Select, _) => "SELECT",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hint {
+    pub glyph: Glyph,
+    pub label: String,
+}
+
+/// The shell's own words, in the language Gizlet OS names in `GIZLET_LANG`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Strings {
+    pub select: &'static str,
+    pub back: &'static str,
+    pub change: &'static str,
+    pub switch_tab: &'static str,
+    pub cancel: &'static str,
+    pub ok: &'static str,
+    pub space: &'static str,
+    pub done: &'static str,
+    pub delete: &'static str,
+}
+
+impl Strings {
+    pub const EN: Strings = Strings {
+        select: "Select",
+        back: "Back",
+        change: "Change",
+        switch_tab: "Switch",
+        cancel: "Cancel",
+        ok: "OK",
+        space: "Space",
+        done: "Done",
+        delete: "Delete",
+    };
+
+    pub const ZH: Strings = Strings {
+        select: "选择",
+        back: "返回",
+        change: "调整",
+        switch_tab: "切换",
+        cancel: "取消",
+        ok: "确定",
+        space: "空格",
+        done: "完成",
+        delete: "删除",
+    };
+
+    /// For a language tag such as `zh-CN` or `en`.
+    pub fn for_lang(lang: &str) -> Strings {
+        if lang.to_ascii_lowercase().starts_with("zh") {
+            Strings::ZH
+        } else {
+            Strings::EN
+        }
+    }
+
+    /// From `GIZLET_LANG`, then `LANG`.
+    pub fn from_env() -> Strings {
+        let lang = std::env::var("GIZLET_LANG").or_else(|_| std::env::var("LANG")).unwrap_or_default();
+        Strings::for_lang(&lang)
+    }
+
+    /// [`Strings::from_env`], read once.
+    pub fn current() -> Strings {
+        static CURRENT: std::sync::OnceLock<Strings> = std::sync::OnceLock::new();
+        *CURRENT.get_or_init(Strings::from_env)
+    }
+}
+
+/// A page: build it, then turn it into an element with `.into()`.
+pub struct Page<M> {
+    title: String,
+    brand: bool,
+    body: Option<Element<M>>,
+    tabs: Option<Element<M>>,
+    on_page: Option<Rc<dyn Fn(i8) -> M>>,
+    overlays: Vec<Element<M>>,
+    on_back: Option<(M, Option<String>)>,
+    key: Option<u64>,
+    status: bool,
+    hints: bool,
+    margin: Option<f32>,
+}
+
+/// A page titled `title`.
+pub fn page<M>(title: impl Into<String>) -> Page<M> {
+    Page {
+        title: title.into(),
+        brand: false,
+        body: None,
+        tabs: None,
+        on_page: None,
+        overlays: Vec::new(),
+        on_back: None,
+        key: None,
+        status: true,
+        hints: true,
+        margin: None,
+    }
+}
+
+impl<M: Clone + 'static> Page<M> {
+    /// Shows the Gizlet mark before the title, as on a home page.
+    pub fn brand(mut self) -> Self {
+        self.brand = true;
+        self
+    }
+
+    /// The page's content, between the title and the hints. It fills the
+    /// space; make it scroll with [`Element::scroll`] when it may not fit.
+    pub fn body(mut self, body: Element<M>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Tabs under the title; L and R switch them anywhere on the page.
+    pub fn tabs(mut self, labels: Vec<String>, selected: usize, on_select: impl Fn(usize) -> M + 'static) -> Self {
+        let n = labels.len().max(1);
+        let f = Rc::new(on_select);
+        let g = f.clone();
+        self.tabs = Some(tabs(labels, selected, move |i| f(i)));
+        self.on_page = Some(Rc::new(move |d: i8| g((selected as i64 + d as i64).rem_euclid(n as i64) as usize)));
+        self
+    }
+
+    /// B on this page, unless something nearer the focus takes it.
+    pub fn on_back(mut self, msg: M) -> Self {
+        self.on_back = Some((msg, None));
+        self
+    }
+
+    /// Like [`Page::on_back`], with the B button's hint reading `hint`.
+    pub fn on_back_hint(mut self, msg: M, hint: impl Into<String>) -> Self {
+        self.on_back = Some((msg, Some(hint.into())));
+        self
+    }
+
+    /// A dialog, keyboard or toast over the page.
+    pub fn overlay(mut self, el: Option<Element<M>>) -> Self {
+        self.overlays.extend(el);
+        self
+    }
+
+    /// The page's identity: pages with different keys keep their own focus and scroll.
+    pub fn key(mut self, key: impl Hash) -> Self {
+        self.key = Some(crate::element::hash_key(key));
+        self
+    }
+
+    /// Leaves out the clock and battery.
+    pub fn no_status(mut self) -> Self {
+        self.status = false;
+        self
+    }
+
+    /// Leaves out the bottom bar with the hints.
+    pub fn no_hints(mut self) -> Self {
+        self.hints = false;
+        self
+    }
+
+    /// The left and right margin of the body; the theme's by default.
+    pub fn margin(mut self, m: f32) -> Self {
+        self.margin = Some(m);
+        self
+    }
+}
+
+impl<M: Clone + 'static> From<Page<M>> for Element<M> {
+    fn from(p: Page<M>) -> Element<M> {
+        // Bar heights and margins are the theme's density's: the runtime sets
+        // them on the parts marked with `ShellPart` before each layout.
+        let mut top = row::<M>([]).align(Align::Center).fill_width().gap(14.0).shell(ShellPart::TopBar);
+        if p.brand {
+            top = top.child(crate::widgets::icon(Icon::Logo, 40.0).role(Role::Primary));
+        }
+        top = top.child(text(p.title).style(Type::Headline)).child(spacer().fill_width());
+        if p.status {
+            top = top.child(Element::new(Widget::StatusBar).width(Size::Fixed(240.0)).fill_height());
+        }
+        let mut col = column([top]).fill();
+        if let Some(t) = p.tabs {
+            col = col.child(row([t]).fill_width().shell(ShellPart::Tabs));
+        }
+        let body = column([p.body.unwrap_or_else(spacer).fill()]).fill();
+        col = col.child(match p.margin {
+            Some(m) => body.padding(Insets { top: 4.0, right: m, bottom: 10.0, left: m }),
+            None => body.shell(ShellPart::Body),
+        });
+        if p.hints {
+            col = col.child(Element::new(Widget::HintBar).fill_width().shell(ShellPart::BottomBar));
+        }
+        let mut root = stack([col]).fill().focus_scope().appear();
+        root.widget = Widget::Background;
+        root.key = p.key;
+        root.children.extend(p.overlays);
+        if let Some(b) = p.on_back {
+            root.on.back = Some(b);
+        }
+        root.on.page = p.on_page.map(|f| (f, None));
+        root
+    }
+}
+
+/// A part of the page whose size comes from the theme's density.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellPart {
+    TopBar,
+    Tabs,
+    Body,
+    BottomBar,
+    /// A toast's distance from the bottom.
+    ToastArea,
+}
+
+impl ShellPart {
+    /// Sets `el`'s size and padding from `d`.
+    pub(crate) fn apply<M>(self, el: &mut Element<M>, d: &crate::theme::Density) {
+        match self {
+            ShellPart::TopBar => {
+                el.height = Size::Fixed(d.top_bar);
+                el.padding = Insets::xy(d.margin, 0.0);
+            }
+            ShellPart::Tabs => el.padding = Insets { top: 0.0, right: d.margin, bottom: 14.0, left: d.margin },
+            ShellPart::Body => el.padding = Insets { top: 4.0, right: d.margin, bottom: 10.0, left: d.margin },
+            ShellPart::BottomBar => el.height = Size::Fixed(d.bottom_bar),
+            ShellPart::ToastArea => {
+                el.padding = Insets { top: 0.0, right: 0.0, bottom: d.bottom_bar + 18.0, left: 0.0 }
+            }
+        }
+    }
+}
+
+/// A dialog: build it, then turn it into an element with `.into()` and pass
+/// it to [`Page::overlay`].
+pub struct Dialog<M> {
+    title: String,
+    body: String,
+    content: Option<Element<M>>,
+    actions: Vec<Element<M>>,
+    on_back: Option<M>,
+}
+
+pub fn dialog<M>(title: impl Into<String>, body: impl Into<String>) -> Dialog<M> {
+    Dialog { title: title.into(), body: body.into(), content: None, actions: Vec::new(), on_back: None }
+}
+
+impl<M: Clone + 'static> Dialog<M> {
+    /// A button along the bottom; the first one added takes the focus.
+    pub fn action(mut self, label: impl Into<String>, msg: M) -> Self {
+        let style = if self.actions.is_empty() {
+            crate::element::ButtonStyle::Filled
+        } else {
+            crate::element::ButtonStyle::Tonal
+        };
+        let mut b = button(label).button_style(style).on_press(msg);
+        if self.actions.is_empty() {
+            b = b.autofocus();
+        }
+        self.actions.push(b);
+        self
+    }
+
+    /// A destructive action, in the error color.
+    pub fn danger(mut self, label: impl Into<String>, msg: M) -> Self {
+        let mut b = button(label).button_style(crate::element::ButtonStyle::Danger).on_press(msg);
+        if self.actions.is_empty() {
+            b = b.autofocus();
+        }
+        self.actions.push(b);
+        self
+    }
+
+    /// More content between the body and the buttons.
+    pub fn content(mut self, el: Element<M>) -> Self {
+        self.content = Some(el);
+        self
+    }
+
+    /// B, or a click outside: closes the dialog.
+    pub fn on_back(mut self, msg: M) -> Self {
+        self.on_back = Some(msg);
+        self
+    }
+}
+
+impl<M: Clone + 'static> From<Dialog<M>> for Element<M> {
+    fn from(d: Dialog<M>) -> Element<M> {
+        let mut inner = column([text(d.title).style(Type::Title).fill_width()]).gap(16.0).fill_width();
+        if !d.body.is_empty() {
+            inner = inner.child(text(d.body).wrap().role(Role::OnSurfaceVariant).fill_width());
+        }
+        if let Some(c) = d.content {
+            inner = inner.child(c);
+        }
+        let mut actions: Vec<Element<M>> = d.actions;
+        actions.reverse();
+        inner = inner
+            .child(spacer().height(Size::Fixed(8.0)))
+            .child(row(actions).gap(14.0).justify(Justify::End).fill_width());
+        let mut sheet = crate::widgets::card(inner).fill_width().max_width(680.0).elevation(3).pad(30.0);
+        sheet.widget = Widget::Surface { color: None, role: Role::Surface, radius: 28.0, elevation: 3, border: false };
+        let scrim = Element::new(Widget::Scrim).fill();
+        let mut root = stack([scrim, sheet]).fill().center().padding(Insets::all(40.0)).modal().appear();
+        if let Some(b) = d.on_back {
+            root = root.on_back(b);
+        }
+        root
+    }
+}
+
+/// A short message near the bottom of the page that fades out after a few
+/// seconds. A new `id` shows it again.
+pub fn toast<M>(message: impl Into<String>, id: impl Hash) -> Element<M> {
+    let t = Element::new(Widget::Toast(message.into()));
+    column([t])
+        .fill()
+        .align(Align::Center)
+        .justify(Justify::End)
+        .shell(ShellPart::ToastArea)
+        .key(id)
+        .toast_layer()
+        .appear()
+}
+
+/// Seconds a toast stays before it fades.
+pub const TOAST_SECONDS: f64 = 2.6;
+
+/// A stack of pages: the app's navigation state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nav<R> {
+    stack: Vec<R>,
+}
+
+impl<R> Nav<R> {
+    pub fn new(root: R) -> Nav<R> {
+        Nav { stack: vec![root] }
+    }
+
+    pub fn push(&mut self, page: R) {
+        self.stack.push(page);
+    }
+
+    /// Goes back a page; false on the first page, which stays.
+    pub fn pop(&mut self) -> bool {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn top(&self) -> &R {
+        self.stack.last().expect("a Nav always has a page")
+    }
+
+    pub fn top_mut(&mut self) -> &mut R {
+        self.stack.last_mut().expect("a Nav always has a page")
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// Replaces the current page.
+    pub fn replace(&mut self, page: R) {
+        *self.top_mut() = page;
+    }
+
+    pub fn pages(&self) -> &[R] {
+        &self.stack
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_name_the_physical_button() {
+        assert_eq!(Glyph::Activate.text(false), "A");
+        assert_eq!(Glyph::Activate.text(true), "B");
+        assert_eq!(Glyph::Back.text(true), "A");
+    }
+
+    #[test]
+    fn the_first_page_stays() {
+        let mut nav = Nav::new(1);
+        nav.push(2);
+        assert_eq!((nav.depth(), *nav.top()), (2, 2));
+        assert!(nav.pop());
+        assert!(!nav.pop());
+        assert_eq!(*nav.top(), 1);
+    }
+
+    #[test]
+    fn languages() {
+        assert_eq!(Strings::for_lang("zh-CN").back, "返回");
+        assert_eq!(Strings::for_lang("en_US.UTF-8").back, "Back");
+    }
+}

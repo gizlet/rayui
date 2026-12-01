@@ -1,0 +1,581 @@
+//! Lays out an element tree into rectangles, in two steps per element:
+//! measure what the children want, then place them.
+//!
+//! The result is a flat list of [`Node`]s in tree order (parents before
+//! children, so drawing in order paints children on top), with each node's
+//! rectangle on screen, its clip, its layer and its subtree's extent. Hit
+//! testing and focus navigation work on this list.
+
+use crate::element::{child_id, Align, Axis, Container, Element, Id, Justify, Layer, Size};
+use crate::geom::Rect;
+use crate::paint::Measure;
+use crate::theme::Theme;
+use std::collections::HashMap;
+
+pub struct Node<'a, M> {
+    pub el: &'a Element<M>,
+    pub id: Id,
+    /// On screen, after scrolling.
+    pub rect: Rect,
+    /// The part of the screen the node may draw on.
+    pub clip: Rect,
+    pub parent: Option<usize>,
+    /// The index of the node that starts this node's layer (0 for the root).
+    pub layer: usize,
+    /// The nearest scrolling ancestor.
+    pub scroller: Option<usize>,
+    /// One past the last node of this node's subtree.
+    pub end: usize,
+}
+
+/// A scrolling container's extent along its axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollInfo {
+    pub axis: Axis,
+    pub viewport: f32,
+    pub content: f32,
+}
+
+impl ScrollInfo {
+    pub fn max_offset(&self) -> f32 {
+        (self.content - self.viewport).max(0.0)
+    }
+}
+
+pub struct Layout<'a, M> {
+    pub nodes: Vec<Node<'a, M>>,
+    pub scrolls: HashMap<Id, ScrollInfo>,
+}
+
+pub struct LayoutCx<'t, 'm> {
+    pub theme: &'t Theme,
+    pub measure: &'m mut dyn Measure,
+    /// The current scroll offset of a scrolling container.
+    pub offset: &'t dyn Fn(Id) -> f32,
+}
+
+pub const ROOT_ID: Id = 0x5241_5955_4900_0001;
+
+/// Lays `root` out over `screen`.
+pub fn layout<'a, M>(root: &'a Element<M>, screen: Rect, cx: &mut LayoutCx) -> Layout<'a, M> {
+    let mut out = Layout { nodes: Vec::new(), scrolls: HashMap::new() };
+    let id = root.key.map_or(ROOT_ID, |k| child_id(ROOT_ID, Some(k), 0));
+    arrange(root, screen, id, None, screen, 0, None, cx, &mut out);
+    out
+}
+
+fn clamp_w<M>(el: &Element<M>, w: f32) -> f32 {
+    el.max_width.map_or(w, |m| w.min(m))
+}
+
+/// The size `el` wants when it may be at most `max_w` wide.
+pub fn measure<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
+    let max_w = clamp_w(el, max_w).max(0.0);
+    let outer_w = match el.width {
+        Size::Fixed(w) => w,
+        _ => max_w,
+    };
+    let inner_max = (outer_w - el.padding.horizontal()).max(0.0);
+    let (cw, ch) = if el.children.is_empty() {
+        crate::widgets::intrinsic(&el.widget, cx.theme, cx.measure, inner_max)
+    } else {
+        let gaps = el.gap * el.children.len().saturating_sub(1) as f32;
+        match el.container {
+            Container::Flex(Axis::Row) => {
+                let mut w = gaps;
+                let mut h: f32 = 0.0;
+                for c in &el.children {
+                    let (cw, ch) = measure_child(c, inner_max, cx);
+                    w += cw;
+                    h = h.max(ch);
+                }
+                (w, h)
+            }
+            Container::Flex(Axis::Column) => {
+                let mut w: f32 = 0.0;
+                let mut h = gaps;
+                for c in &el.children {
+                    let (cw, ch) = measure_child(c, inner_max, cx);
+                    w = w.max(cw);
+                    h += ch;
+                }
+                (w, h)
+            }
+            Container::Grid { columns } => {
+                let n = columns.max(1);
+                let cell = cell_width(inner_max, n, el.gap);
+                let rows: Vec<f32> = el.children.chunks(n).map(|row| row_height(row, cell, cx)).collect();
+                let h = rows.iter().sum::<f32>() + el.gap * rows.len().saturating_sub(1) as f32;
+                (inner_max, h)
+            }
+            Container::Stack => {
+                let mut w: f32 = 0.0;
+                let mut h: f32 = 0.0;
+                for c in &el.children {
+                    let (cw, ch) = measure_child(c, inner_max, cx);
+                    w = w.max(cw);
+                    h = h.max(ch);
+                }
+                (w, h)
+            }
+        }
+    };
+    let w = match el.width {
+        Size::Fixed(w) => w,
+        _ => (cw + el.padding.horizontal()).min(max_w),
+    };
+    let h = match el.height {
+        Size::Fixed(h) => h,
+        _ => ch + el.padding.vertical(),
+    };
+    (clamp_w(el, w), h)
+}
+
+fn measure_child<M>(c: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
+    let (w, h) = measure(c, max_w, cx);
+    let w = match c.width {
+        Size::Fixed(v) => v,
+        _ => w,
+    };
+    let h = match c.height {
+        Size::Fixed(v) => v,
+        _ => h,
+    };
+    (w, h)
+}
+
+fn cell_width(inner_w: f32, columns: usize, gap: f32) -> f32 {
+    ((inner_w - gap * (columns.saturating_sub(1)) as f32) / columns as f32).max(0.0)
+}
+
+fn row_height<M>(row: &[Element<M>], cell: f32, cx: &mut LayoutCx) -> f32 {
+    row.iter()
+        .map(|c| match c.height {
+            Size::Fixed(h) => h,
+            _ => measure(c, cell, cx).1,
+        })
+        .fold(0.0, f32::max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arrange<'a, M>(
+    el: &'a Element<M>,
+    rect: Rect,
+    id: Id,
+    parent: Option<usize>,
+    clip: Rect,
+    layer: usize,
+    scroller: Option<usize>,
+    cx: &mut LayoutCx,
+    out: &mut Layout<'a, M>,
+) {
+    let index = out.nodes.len();
+    let layer = if el.layer != Layer::Normal { index } else { layer };
+    out.nodes.push(Node { el, id, rect, clip, parent, layer, scroller, end: index + 1 });
+    let inner = rect.inset(el.padding);
+    let child_clip = if el.scroll { clip.intersect(&rect) } else { clip };
+    let child_scroller = if el.scroll { Some(index) } else { scroller };
+    let offset = if el.scroll { (cx.offset)(id) } else { 0.0 };
+
+    let place = |i: usize, c: &'a Element<M>, r: Rect, cx: &mut LayoutCx, out: &mut Layout<'a, M>| {
+        let cid = child_id(id, c.key, i);
+        arrange(c, r, cid, Some(index), child_clip, layer, child_scroller, cx, out);
+    };
+
+    match el.container {
+        Container::Flex(axis) => {
+            let row = axis == Axis::Row;
+            let (main_avail, cross_avail) = if row { (inner.w, inner.h) } else { (inner.h, inner.w) };
+            let n = el.children.len();
+            let mut mains = Vec::with_capacity(n);
+            let mut crosses = Vec::with_capacity(n);
+            let mut weight = 0.0;
+            for c in &el.children {
+                let (main_size, cross_size) = if row { (c.width, c.height) } else { (c.height, c.width) };
+                if row {
+                    let fill = matches!(main_size, Size::Fill(_)) && !el.scroll;
+                    let w = match main_size {
+                        Size::Fixed(v) => v,
+                        _ if fill => 0.0,
+                        _ => measure(c, inner.w, cx).0,
+                    };
+                    if let (Size::Fill(f), true) = (main_size, fill) {
+                        weight += f;
+                    }
+                    mains.push(w);
+                    crosses.push(cross_size);
+                } else {
+                    let w = match cross_size {
+                        Size::Fixed(v) => v,
+                        Size::Fill(_) => clamp_w(c, cross_avail),
+                        Size::Fit => measure(c, cross_avail, cx).0.min(cross_avail),
+                    };
+                    let fill = matches!(main_size, Size::Fill(_)) && !el.scroll;
+                    let h = match main_size {
+                        Size::Fixed(v) => v,
+                        _ if fill => 0.0,
+                        _ => measure(c, w, cx).1,
+                    };
+                    if let (Size::Fill(f), true) = (main_size, fill) {
+                        weight += f;
+                    }
+                    mains.push(h);
+                    crosses.push(Size::Fixed(w));
+                }
+            }
+            let gaps = el.gap * n.saturating_sub(1) as f32;
+            let used: f32 = mains.iter().sum::<f32>() + gaps;
+            let free = (main_avail - used).max(0.0);
+            if weight > 0.0 {
+                for (c, m) in el.children.iter().zip(mains.iter_mut()) {
+                    let main_size = if row { c.width } else { c.height };
+                    if let Size::Fill(f) = main_size {
+                        *m = free * f / weight;
+                        if row {
+                            *m = clamp_w(c, *m);
+                        }
+                    }
+                }
+            }
+            // A row whose children do not fit shrinks those not of a fixed size alike.
+            let over = mains.iter().sum::<f32>() + gaps - main_avail;
+            if row && !el.scroll && weight == 0.0 && over > 0.0 {
+                let flexible = |c: &Element<M>| !matches!(c.width, Size::Fixed(_));
+                let shrinkable: f32 =
+                    el.children.iter().zip(&mains).filter(|(c, _)| flexible(c)).map(|(_, m)| *m).sum();
+                if shrinkable > 0.0 {
+                    let k = ((shrinkable - over) / shrinkable).max(0.0);
+                    for (c, m) in el.children.iter().zip(mains.iter_mut()) {
+                        if flexible(c) {
+                            *m *= k;
+                        }
+                    }
+                }
+            }
+            let used: f32 = mains.iter().sum::<f32>() + gaps;
+            let free = (main_avail - used).max(0.0);
+            let (mut pos, extra_gap) = if weight > 0.0 || el.scroll {
+                (0.0, 0.0)
+            } else {
+                match el.justify {
+                    Justify::Start => (0.0, 0.0),
+                    Justify::Center => (free / 2.0, 0.0),
+                    Justify::End => (free, 0.0),
+                    Justify::SpaceBetween if n > 1 => (0.0, free / (n - 1) as f32),
+                    Justify::SpaceBetween => (0.0, 0.0),
+                }
+            };
+            if el.scroll {
+                out.scrolls.insert(id, ScrollInfo { axis, viewport: main_avail, content: used });
+            }
+            pos -= offset;
+            for (i, c) in el.children.iter().enumerate() {
+                let main = mains[i];
+                let cross = if row {
+                    match crosses[i] {
+                        Size::Fixed(v) => v,
+                        Size::Fill(_) => cross_avail,
+                        Size::Fit => measure(c, main, cx).1.min(cross_avail.max(0.0)),
+                    }
+                } else {
+                    match crosses[i] {
+                        Size::Fixed(v) => v,
+                        _ => cross_avail,
+                    }
+                };
+                let cross_pos = match el.align {
+                    Align::Start => 0.0,
+                    Align::Center => (cross_avail - cross) / 2.0,
+                    Align::End => cross_avail - cross,
+                };
+                let r = if row {
+                    Rect::new(inner.x + pos, inner.y + cross_pos, main, cross)
+                } else {
+                    Rect::new(inner.x + cross_pos, inner.y + pos, cross, main)
+                };
+                place(i, c, r, cx, out);
+                pos += main + el.gap + extra_gap;
+            }
+        }
+        Container::Grid { columns } => {
+            let n = columns.max(1);
+            let cell = cell_width(inner.w, n, el.gap);
+            let mut y = 0.0;
+            let mut rows = 0;
+            for (r, chunk) in el.children.chunks(n).enumerate() {
+                let h = row_height(chunk, cell, cx);
+                for (k, c) in chunk.iter().enumerate() {
+                    let i = r * n + k;
+                    let x = inner.x + k as f32 * (cell + el.gap);
+                    place(i, c, Rect::new(x, inner.y + y - offset, cell, h), cx, out);
+                }
+                y += h + el.gap;
+                rows += 1;
+            }
+            let content = if rows > 0 { y - el.gap } else { 0.0 };
+            if el.scroll {
+                out.scrolls.insert(id, ScrollInfo { axis: Axis::Column, viewport: inner.h, content });
+            }
+        }
+        Container::Stack => {
+            for (i, c) in el.children.iter().enumerate() {
+                let w = match c.width {
+                    Size::Fixed(v) => v,
+                    Size::Fill(_) => clamp_w(c, inner.w),
+                    Size::Fit => measure(c, inner.w, cx).0.min(inner.w),
+                };
+                let h = match c.height {
+                    Size::Fixed(v) => v,
+                    Size::Fill(_) => inner.h,
+                    Size::Fit => measure(c, w, cx).1,
+                };
+                let x = match el.align {
+                    Align::Start => 0.0,
+                    Align::Center => (inner.w - w) / 2.0,
+                    Align::End => inner.w - w,
+                };
+                let y = match el.justify {
+                    Justify::Start | Justify::SpaceBetween => 0.0,
+                    Justify::Center => (inner.h - h) / 2.0,
+                    Justify::End => inner.h - h,
+                };
+                place(i, c, Rect::new(inner.x + x, inner.y + y, w, h), cx, out);
+            }
+        }
+    }
+    out.nodes[index].end = out.nodes.len();
+}
+
+impl<M> Layout<'_, M> {
+    /// The subtree range of the topmost modal layer, or of everything.
+    pub fn active_range(&self) -> std::ops::Range<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, n)| n.el.layer == Layer::Modal)
+            .map_or(0..self.nodes.len(), |(i, n)| i..n.end)
+    }
+
+    /// Whether node `i` may take the focus or the pointer now.
+    pub fn reachable(&self, i: usize, range: &std::ops::Range<usize>) -> bool {
+        range.contains(&i) && self.nodes[self.nodes[i].layer].el.layer != Layer::Toast && !self.hidden_by_disabled(i)
+    }
+
+    fn hidden_by_disabled(&self, i: usize) -> bool {
+        let mut at = Some(i);
+        while let Some(k) = at {
+            if self.nodes[k].el.disabled {
+                return true;
+            }
+            at = self.nodes[k].parent;
+        }
+        false
+    }
+
+    /// Nodes that can take the focus now.
+    pub fn focusable(&self) -> Vec<usize> {
+        let range = self.active_range();
+        range
+            .clone()
+            .filter(|&i| self.nodes[i].el.takes_focus() && self.reachable(i, &range) && !self.nodes[i].clip.is_empty())
+            .collect()
+    }
+
+    /// The node a pointer at (x, y) acts on: the topmost interactive one under it.
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        let range = self.active_range();
+        range.clone().rev().find(|&i| {
+            let n = &self.nodes[i];
+            (n.el.takes_focus() || n.el.on.select.is_some())
+                && self.reachable(i, &range)
+                && n.rect.contains(x, y)
+                && n.clip.contains(x, y)
+        })
+    }
+
+    /// The topmost scrolling container under (x, y).
+    pub fn scroller_at(&self, x: f32, y: f32) -> Option<usize> {
+        let range = self.active_range();
+        range.clone().rev().find(|&i| {
+            let n = &self.nodes[i];
+            n.el.scroll && n.rect.contains(x, y) && n.clip.contains(x, y)
+        })
+    }
+
+    pub fn index_of(&self, id: Id) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id)
+    }
+
+    /// Node `i` and its ancestors, nearest first.
+    pub fn ancestry(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(Some(i), move |&k| self.nodes[k].parent)
+    }
+
+    /// Node `i` and its ancestors up to the root of its modal layer: what
+    /// handles its buttons. A dialog's page does not.
+    pub fn scope(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(
+            Some(i),
+            move |&k| {
+                if self.nodes[k].el.layer == Layer::Modal {
+                    None
+                } else {
+                    self.nodes[k].parent
+                }
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::platform::fonts::Weight;
+    use crate::widgets::*;
+
+    pub struct Mono;
+
+    impl Measure for Mono {
+        fn text_width(&mut self, text: &str, size: f32, _: Weight) -> f32 {
+            text.chars().count() as f32 * size * 0.5
+        }
+    }
+
+    pub fn lay<M>(root: &Element<M>, w: f32, h: f32) -> Layout<'_, M> {
+        let theme = Theme::default();
+        let no_scroll = |_| 0.0;
+        let mut cx = LayoutCx { theme: &theme, measure: &mut Mono, offset: &no_scroll };
+        layout(root, Rect::new(0.0, 0.0, w, h), &mut cx)
+    }
+
+    fn rect_of<M>(l: &Layout<M>, i: usize) -> Rect {
+        l.nodes[i].rect
+    }
+
+    #[test]
+    fn a_row_shares_free_space_by_weight() {
+        let el: Element<()> =
+            row([spacer().width(Size::Fixed(100.0)), spacer().width(Size::Fill(1.0)), spacer().width(Size::Fill(3.0))])
+                .gap(10.0)
+                .fill();
+        let l = lay(&el, 520.0, 100.0);
+        assert_eq!(rect_of(&l, 1), Rect::new(0.0, 0.0, 100.0, 0.0));
+        assert_eq!(rect_of(&l, 2).x, 110.0);
+        assert_eq!(rect_of(&l, 2).w, 100.0);
+        assert_eq!(rect_of(&l, 3), Rect::new(220.0, 0.0, 300.0, 0.0));
+    }
+
+    #[test]
+    fn a_column_stacks_fit_children_and_centers_them() {
+        let el: Element<()> =
+            column([text("abcd"), text("ab")]).gap(4.0).align(Align::Center).justify(Justify::Center).fill().pad(10.0);
+        let l = lay(&el, 200.0, 200.0);
+        let size = Theme::default().typography.body.size;
+        let line = size * Theme::default().typography.body.line;
+        let (a, b) = (rect_of(&l, 1), rect_of(&l, 2));
+        assert_eq!(a.w, 4.0 * size * 0.5);
+        assert_eq!(a.h, line);
+        assert!((a.cx() - 100.0).abs() < 1e-3 && (b.cx() - 100.0).abs() < 1e-3);
+        assert!((a.y - (100.0 - (2.0 * line + 4.0) / 2.0)).abs() < 1e-3);
+        assert_eq!(b.y, a.bottom() + 4.0);
+    }
+
+    #[test]
+    fn fill_width_children_span_the_column_and_wrapped_text_grows() {
+        let el: Element<()> = column([text("one two three four five six").wrap().fill_width()]).fill();
+        let l = lay(&el, 120.0, 400.0);
+        let r = rect_of(&l, 1);
+        assert_eq!(r.w, 120.0);
+        let line = Theme::default().typography.body.size * Theme::default().typography.body.line;
+        assert!(r.h >= line * 3.0, "{r:?}");
+    }
+
+    #[test]
+    fn a_grid_makes_equal_cells_in_rows() {
+        let el: Element<()> = grid(3, (0..5).map(|_| spacer().height(Size::Fixed(50.0))).collect()).gap(10.0).fill();
+        let l = lay(&el, 320.0, 300.0);
+        assert_eq!(rect_of(&l, 1), Rect::new(0.0, 0.0, 100.0, 50.0));
+        assert_eq!(rect_of(&l, 3), Rect::new(220.0, 0.0, 100.0, 50.0));
+        assert_eq!(rect_of(&l, 4), Rect::new(0.0, 60.0, 100.0, 50.0));
+        assert_eq!(rect_of(&l, 5), Rect::new(110.0, 60.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn a_scroll_container_reports_its_content_and_offsets_children() {
+        let el: Element<()> = column((0..10).map(|_| spacer().height(Size::Fixed(100.0)).fill_width())).scroll().fill();
+        let theme = Theme::default();
+        let offset = |_| 250.0;
+        let mut cx = LayoutCx { theme: &theme, measure: &mut Mono, offset: &offset };
+        let l = layout(&el, Rect::new(0.0, 0.0, 200.0, 300.0), &mut cx);
+        let info = l.scrolls[&l.nodes[0].id];
+        assert_eq!((info.viewport, info.content, info.max_offset()), (300.0, 1000.0, 700.0));
+        assert_eq!(l.nodes[1].rect.y, -250.0);
+        assert_eq!(l.nodes[3].rect.y, -50.0);
+        // Children are clipped to the viewport.
+        assert_eq!(l.nodes[1].clip, Rect::new(0.0, 0.0, 200.0, 300.0));
+        assert_eq!(l.nodes[1].scroller, Some(0));
+    }
+
+    #[test]
+    fn a_row_that_does_not_fit_shrinks_its_children_alike() {
+        let el: Element<()> = row([text("aaaaaaaaaa"), text("aaaaaaaaaa"), spacer().width(Size::Fixed(20.0))]).fill();
+        let l = lay(&el, 140.0, 100.0);
+        let (a, b, c) = (rect_of(&l, 1), rect_of(&l, 2), rect_of(&l, 3));
+        assert_eq!((a.w, b.w, c.w), (60.0, 60.0, 20.0));
+        assert_eq!(c.right(), 140.0);
+    }
+
+    #[test]
+    fn keys_keep_ids_when_siblings_move() {
+        let a: Element<()> = column([text("x").key("x")]);
+        let b: Element<()> = column([text("new"), text("x").key("x")]);
+        let (la, lb) = (lay(&a, 100.0, 100.0), lay(&b, 100.0, 100.0));
+        assert_eq!(la.nodes[1].id, lb.nodes[2].id);
+        assert_ne!(lb.nodes[1].id, lb.nodes[2].id);
+    }
+
+    #[test]
+    fn hits_the_topmost_interactive_node_and_respects_modals_and_clips() {
+        let el: Element<u8> = stack([
+            column([button("under").on_press(1).fill_width().height(Size::Fixed(100.0))]).fill(),
+            column([button("over").on_press(2).width(Size::Fixed(50.0)).height(Size::Fixed(50.0))]).fill(),
+        ])
+        .fill();
+        let l = lay(&el, 200.0, 200.0);
+        let pressed = |i: Option<usize>| i.and_then(|i| l.nodes[i].el.on.press.as_ref().map(|p| p.0));
+        assert_eq!(pressed(l.hit(10.0, 10.0)), Some(2));
+        assert_eq!(pressed(l.hit(100.0, 10.0)), Some(1));
+        assert_eq!(pressed(l.hit(100.0, 150.0)), None);
+
+        let modal: Element<u8> = stack([
+            button("page").on_press(1).fill(),
+            column([button("ok").on_press(2).width(Size::Fixed(40.0)).height(Size::Fixed(40.0))]).fill().modal(),
+        ])
+        .fill();
+        let l = lay(&modal, 200.0, 200.0);
+        let pressed = |i: Option<usize>| i.and_then(|i| l.nodes[i].el.on.press.as_ref().map(|p| p.0));
+        assert_eq!(pressed(l.hit(10.0, 10.0)), Some(2));
+        assert_eq!(pressed(l.hit(150.0, 150.0)), None, "the page under a modal takes no clicks");
+        assert_eq!(l.focusable().len(), 1);
+
+        let clipped: Element<u8> = column([
+            button("a").on_press(1).fill_width().height(Size::Fixed(150.0)),
+            button("b").on_press(2).fill_width().height(Size::Fixed(150.0)),
+        ])
+        .scroll()
+        .fill();
+        let l = lay(&clipped, 100.0, 200.0);
+        let pressed = |i: Option<usize>| i.and_then(|i| l.nodes[i].el.on.press.as_ref().map(|p| p.0));
+        assert_eq!(pressed(l.hit(50.0, 170.0)), Some(2));
+        assert_eq!(pressed(l.hit(50.0, 250.0)), None, "outside the scroll viewport");
+    }
+
+    #[test]
+    fn disabled_subtrees_take_neither_focus_nor_clicks() {
+        let el: Element<u8> = column([column([button("x").on_press(1).fill_width()]).disabled(true)]).fill();
+        let l = lay(&el, 100.0, 100.0);
+        assert!(l.focusable().is_empty());
+        assert!(l.hit(10.0, 10.0).is_none());
+    }
+}

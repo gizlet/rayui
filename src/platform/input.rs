@@ -1,0 +1,538 @@
+//! Controls, turned into what components understand.
+//!
+//! Each frame the physical state of every button is collected into a
+//! [`RawPad`] from the keyboard, raylib's gamepads and, on Gizlet OS, the
+//! handheld's own evdev devices. Components never see buttons: they get
+//! semantic [`Action`]s, with auto-repeat for held directions and the A/B swap
+//! applied to controller buttons (the keyboard's Enter and Escape keep their
+//! meaning), and [`Pointer`] events from the mouse, and later touch screens.
+
+use crate::geom::Dir;
+use raylib_sys::{self as ffi, GamepadAxis as Axis, GamepadButton as G, KeyboardKey as K};
+
+/// What the user asked for, whatever they pressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    /// D-pad, left stick or arrow keys. On a focused slider or choice, left
+    /// and right become [`Action::Adjust`].
+    Move(Dir),
+    /// A (or B with A/B swapped), Enter, Space; a tap on a touch screen.
+    Activate,
+    /// B, Escape, Backspace.
+    Back,
+    /// Change the focused value by this many steps.
+    Adjust(f32),
+    /// L and R, Q and E: the previous (-1) or next (1) tab or page.
+    Page(i8),
+    /// X, I, Tab: the focused element's secondary action, such as starring it.
+    Secondary,
+    /// Y, U: a page-wide action, such as search or refresh.
+    Tertiary,
+    /// Start, `=`: the app's menu.
+    Menu,
+    /// Select, `-`.
+    Select,
+}
+
+/// A pointer event, in logical units. Mouse events have id 0; touch points
+/// will have their own ids.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Down {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
+    Move {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
+    Up {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
+    /// A wheel or trackpad scroll by (dx, dy) logical units.
+    Wheel {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextInput {
+    Char(char),
+    Backspace,
+    Submit,
+    Cancel,
+}
+
+/// A physical button. Face buttons are named by position, Nintendo style:
+/// A right, B bottom, X top, Y left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Up,
+    Down,
+    Left,
+    Right,
+    A,
+    B,
+    X,
+    Y,
+    L1,
+    R1,
+    L2,
+    R2,
+    Select,
+    Start,
+    Home,
+    L3,
+    R3,
+    VolumeUp,
+    VolumeDown,
+    Power,
+}
+
+impl Button {
+    pub const ALL: [Button; BUTTONS] = [
+        Button::Up,
+        Button::Down,
+        Button::Left,
+        Button::Right,
+        Button::A,
+        Button::B,
+        Button::X,
+        Button::Y,
+        Button::L1,
+        Button::R1,
+        Button::L2,
+        Button::R2,
+        Button::Select,
+        Button::Start,
+        Button::Home,
+        Button::L3,
+        Button::R3,
+        Button::VolumeUp,
+        Button::VolumeDown,
+        Button::Power,
+    ];
+}
+
+pub const BUTTONS: usize = 20;
+
+/// The physical state of the controls this frame.
+#[derive(Clone, Debug, Default)]
+pub struct RawPad {
+    /// The controller's name, when one is connected.
+    pub name: Option<String>,
+    pub buttons: [bool; BUTTONS],
+    /// Left X/Y and right X/Y in -1..1, then the left and right triggers in 0..1.
+    pub axes: [f32; 6],
+}
+
+impl RawPad {
+    pub fn down(&self, b: Button) -> bool {
+        self.buttons[b as usize]
+    }
+
+    pub fn set(&mut self, b: Button) {
+        self.buttons[b as usize] = true;
+    }
+
+    fn merge(&mut self, other: &RawPad) {
+        for (a, b) in self.buttons.iter_mut().zip(other.buttons) {
+            *a |= b;
+        }
+        for (a, b) in self.axes.iter_mut().zip(other.axes) {
+            if b.abs() > a.abs() {
+                *a = b;
+            }
+        }
+        if self.name.is_none() {
+            self.name.clone_from(&other.name);
+        }
+    }
+}
+
+/// One frame of input.
+#[derive(Clone, Debug, Default)]
+pub struct Input {
+    /// Actions started this frame, and repeats of held directions.
+    pub actions: Vec<Action>,
+    pub pointer: Vec<Pointer>,
+    pub text: Vec<TextInput>,
+    /// Anything is held down: the frame is not idle.
+    pub busy: bool,
+    pub raw: RawPad,
+}
+
+impl Input {
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.pointer.is_empty() && self.text.is_empty() && !self.busy
+    }
+}
+
+const REPEAT_DELAY: f32 = 0.38;
+const REPEAT_EVERY: f32 = 0.075;
+const STICK: f32 = 0.55;
+
+/// Keyboard equivalents of the buttons.
+const KEYS: [(K, Button); 21] = [
+    (K::KEY_UP, Button::Up),
+    (K::KEY_DOWN, Button::Down),
+    (K::KEY_LEFT, Button::Left),
+    (K::KEY_RIGHT, Button::Right),
+    (K::KEY_ENTER, Button::A),
+    (K::KEY_SPACE, Button::A),
+    (K::KEY_K, Button::A),
+    (K::KEY_ESCAPE, Button::B),
+    (K::KEY_BACKSPACE, Button::B),
+    (K::KEY_J, Button::B),
+    (K::KEY_I, Button::X),
+    (K::KEY_TAB, Button::X),
+    (K::KEY_U, Button::Y),
+    (K::KEY_Q, Button::L1),
+    (K::KEY_E, Button::R1),
+    (K::KEY_ONE, Button::L2),
+    (K::KEY_THREE, Button::R2),
+    (K::KEY_EQUAL, Button::Start),
+    (K::KEY_MINUS, Button::Select),
+    (K::KEY_RIGHT_BRACKET, Button::VolumeUp),
+    (K::KEY_LEFT_BRACKET, Button::VolumeDown),
+];
+
+/// Keys that type while a text field takes the keyboard: all but the arrows,
+/// which keep moving the focus.
+fn text_key(k: K) -> bool {
+    !matches!(k, K::KEY_UP | K::KEY_DOWN | K::KEY_LEFT | K::KEY_RIGHT)
+}
+
+/// raylib's gamepad buttons; raylib names face buttons by position too.
+const PAD_BUTTONS: [(G, Button); 17] = [
+    (G::GAMEPAD_BUTTON_LEFT_FACE_UP, Button::Up),
+    (G::GAMEPAD_BUTTON_LEFT_FACE_DOWN, Button::Down),
+    (G::GAMEPAD_BUTTON_LEFT_FACE_LEFT, Button::Left),
+    (G::GAMEPAD_BUTTON_LEFT_FACE_RIGHT, Button::Right),
+    (G::GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, Button::A),
+    (G::GAMEPAD_BUTTON_RIGHT_FACE_DOWN, Button::B),
+    (G::GAMEPAD_BUTTON_RIGHT_FACE_UP, Button::X),
+    (G::GAMEPAD_BUTTON_RIGHT_FACE_LEFT, Button::Y),
+    (G::GAMEPAD_BUTTON_LEFT_TRIGGER_1, Button::L1),
+    (G::GAMEPAD_BUTTON_RIGHT_TRIGGER_1, Button::R1),
+    (G::GAMEPAD_BUTTON_LEFT_TRIGGER_2, Button::L2),
+    (G::GAMEPAD_BUTTON_RIGHT_TRIGGER_2, Button::R2),
+    (G::GAMEPAD_BUTTON_MIDDLE_LEFT, Button::Select),
+    (G::GAMEPAD_BUTTON_MIDDLE_RIGHT, Button::Start),
+    (G::GAMEPAD_BUTTON_MIDDLE, Button::Home),
+    (G::GAMEPAD_BUTTON_LEFT_THUMB, Button::L3),
+    (G::GAMEPAD_BUTTON_RIGHT_THUMB, Button::R3),
+];
+
+fn raylib_pads() -> Vec<(i32, String)> {
+    (0..4)
+        .filter(|&i| unsafe { ffi::IsGamepadAvailable(i) })
+        .map(|i| unsafe {
+            let p = ffi::GetGamepadName(i);
+            let name = if p.is_null() {
+                format!("Gamepad {}", i + 1)
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            };
+            (i, name)
+        })
+        .collect()
+}
+
+fn raylib_pad(index: i32, name: String) -> RawPad {
+    let mut raw = RawPad { name: Some(name), ..RawPad::default() };
+    for (g, b) in PAD_BUTTONS {
+        if unsafe { ffi::IsGamepadButtonDown(index, g as i32) } {
+            raw.set(b);
+        }
+    }
+    let axes = [
+        Axis::GAMEPAD_AXIS_LEFT_X,
+        Axis::GAMEPAD_AXIS_LEFT_Y,
+        Axis::GAMEPAD_AXIS_RIGHT_X,
+        Axis::GAMEPAD_AXIS_RIGHT_Y,
+        Axis::GAMEPAD_AXIS_LEFT_TRIGGER,
+        Axis::GAMEPAD_AXIS_RIGHT_TRIGGER,
+    ];
+    for (slot, a) in raw.axes.iter_mut().zip(axes) {
+        let v = unsafe { ffi::GetGamepadAxisMovement(index, a as i32) };
+        // Triggers rest at -1 or 0 depending on the mapping; only the pressed half counts.
+        *slot = if matches!(a, Axis::GAMEPAD_AXIS_LEFT_TRIGGER | Axis::GAMEPAD_AXIS_RIGHT_TRIGGER) {
+            v.clamp(0.0, 1.0)
+        } else {
+            v
+        };
+    }
+    raw
+}
+
+/// A held control that maps to an action, before auto-repeat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Move(Dir),
+    Activate,
+    Back,
+    Page(i8),
+    Secondary,
+    Tertiary,
+    Menu,
+    Select,
+}
+
+impl Held {
+    fn action(self) -> Action {
+        match self {
+            Held::Move(d) => Action::Move(d),
+            Held::Activate => Action::Activate,
+            Held::Back => Action::Back,
+            Held::Page(p) => Action::Page(p),
+            Held::Secondary => Action::Secondary,
+            Held::Tertiary => Action::Tertiary,
+            Held::Menu => Action::Menu,
+            Held::Select => Action::Select,
+        }
+    }
+
+    fn repeats(self) -> bool {
+        matches!(self, Held::Move(_))
+    }
+}
+
+/// The controls held on `pad`, with A and B swapped when `swap_ab`.
+fn held_of(pad: &RawPad, swap_ab: bool, out: &mut Vec<Held>) {
+    let (lx, ly) = (pad.axes[0], pad.axes[1]);
+    let (a, b) = if swap_ab { (Button::B, Button::A) } else { (Button::A, Button::B) };
+    let pairs = [
+        (Held::Move(Dir::Up), pad.down(Button::Up) || ly < -STICK),
+        (Held::Move(Dir::Down), pad.down(Button::Down) || ly > STICK),
+        (Held::Move(Dir::Left), pad.down(Button::Left) || lx < -STICK),
+        (Held::Move(Dir::Right), pad.down(Button::Right) || lx > STICK),
+        (Held::Activate, pad.down(a)),
+        (Held::Back, pad.down(b)),
+        (Held::Secondary, pad.down(Button::X)),
+        (Held::Tertiary, pad.down(Button::Y)),
+        (Held::Page(-1), pad.down(Button::L1)),
+        (Held::Page(1), pad.down(Button::R1)),
+        (Held::Menu, pad.down(Button::Start)),
+        (Held::Select, pad.down(Button::Select)),
+    ];
+    for (h, down) in pairs {
+        if down && !out.contains(&h) {
+            out.push(h);
+        }
+    }
+}
+
+/// Turns held controls into actions: one on press, then repeats for directions.
+#[derive(Default)]
+struct Repeater {
+    held_for: Vec<(Held, f32, f32)>,
+}
+
+impl Repeater {
+    fn step(&mut self, down: &[Held], dt: f32, out: &mut Vec<Action>) {
+        let mut next_held = Vec::new();
+        for &h in down {
+            match self.held_for.iter().find(|(x, _, _)| *x == h) {
+                None => {
+                    out.push(h.action());
+                    next_held.push((h, 0.0, REPEAT_DELAY));
+                }
+                Some(&(_, t, mut next)) => {
+                    let t = t + dt;
+                    if h.repeats() && t >= next {
+                        next += REPEAT_EVERY;
+                        out.push(h.action());
+                    }
+                    next_held.push((h, t, next));
+                }
+            }
+        }
+        self.held_for = next_held;
+    }
+}
+
+/// Reads the controls each frame.
+pub struct Controls {
+    /// A and B swapped on controllers, as Gizlet OS's setting asks (`GIZLET_SWAP_AB=1`).
+    pub swap_ab: bool,
+    repeater: Repeater,
+    mouse: Option<(f32, f32)>,
+    mouse_down: bool,
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    evdev: super::evdev::Evdev,
+}
+
+impl Default for Controls {
+    fn default() -> Controls {
+        Controls::new(std::env::var("GIZLET_SWAP_AB").is_ok_and(|v| v == "1"))
+    }
+}
+
+impl Controls {
+    pub fn new(swap_ab: bool) -> Controls {
+        Controls {
+            swap_ab,
+            repeater: Repeater::default(),
+            mouse: None,
+            mouse_down: false,
+            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+            evdev: Default::default(),
+        }
+    }
+
+    /// Names of the connected controllers.
+    pub fn gamepads(&self) -> Vec<String> {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        {
+            let pads = self.evdev.pads();
+            if !pads.is_empty() {
+                return pads;
+            }
+        }
+        raylib_pads().into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// Reads this frame's controls. While `text_mode` is on, the keyboard types
+    /// instead of pressing buttons, except for the arrow keys. `scale` converts
+    /// window points to logical units.
+    pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, scale: f32) -> Input {
+        let mut input = Input::default();
+        let key = |k: K| unsafe { ffi::IsKeyDown(k as i32) };
+        let key_pressed = |k: K| unsafe { ffi::IsKeyPressed(k as i32) || ffi::IsKeyPressedRepeat(k as i32) };
+        if text_mode {
+            loop {
+                let c = unsafe { ffi::GetCharPressed() };
+                if c == 0 {
+                    break;
+                }
+                if let Some(ch) = char::from_u32(c as u32) {
+                    input.text.push(TextInput::Char(ch));
+                }
+            }
+            if key_pressed(K::KEY_BACKSPACE) {
+                input.text.push(TextInput::Backspace);
+            }
+            if key_pressed(K::KEY_ENTER) {
+                input.text.push(TextInput::Submit);
+            }
+            if key_pressed(K::KEY_ESCAPE) {
+                input.text.push(TextInput::Cancel);
+            }
+        } else {
+            // Drain typed characters so they don't arrive when a text field opens later.
+            while unsafe { ffi::GetCharPressed() } != 0 {}
+        }
+
+        let mut keys = RawPad::default();
+        for (k, b) in KEYS {
+            if (!text_mode || !text_key(k)) && key(k) {
+                keys.set(b);
+            }
+        }
+
+        // The handheld's own devices replace raylib's view of the same gamepad.
+        let mut pad = RawPad::default();
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        let own = {
+            self.evdev.poll(time);
+            self.evdev.state(&mut pad)
+        };
+        #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+        let own = {
+            let _ = time;
+            false
+        };
+        if !own {
+            if let Some((i, name)) = raylib_pads().into_iter().next() {
+                pad = raylib_pad(i, name);
+            }
+        }
+
+        let mut down = Vec::new();
+        held_of(&pad, self.swap_ab, &mut down);
+        held_of(&keys, false, &mut down);
+        self.repeater.step(&down, dt, &mut input.actions);
+        input.busy = !down.is_empty();
+
+        self.read_mouse(scale, &mut input.pointer);
+        input.busy |= self.mouse_down;
+
+        let mut raw = pad;
+        raw.merge(&keys);
+        input.raw = raw;
+        input
+    }
+
+    fn read_mouse(&mut self, scale: f32, out: &mut Vec<Pointer>) {
+        let m = unsafe { ffi::GetMousePosition() };
+        let (x, y) = (m.x / scale, m.y / scale);
+        let pressed = unsafe { ffi::IsMouseButtonPressed(ffi::MouseButton::MOUSE_BUTTON_LEFT as i32) };
+        let released = unsafe { ffi::IsMouseButtonReleased(ffi::MouseButton::MOUSE_BUTTON_LEFT as i32) };
+        let moved = self.mouse.is_some_and(|(px, py)| (px - x).abs() > 0.01 || (py - y).abs() > 0.01);
+        // The first position is where raylib put the cursor, not a movement.
+        if self.mouse.is_some() && moved {
+            out.push(Pointer::Move { id: 0, x, y });
+        }
+        self.mouse = Some((x, y));
+        if pressed {
+            self.mouse_down = true;
+            out.push(Pointer::Down { id: 0, x, y });
+        }
+        if released && self.mouse_down {
+            self.mouse_down = false;
+            out.push(Pointer::Up { id: 0, x, y });
+        }
+        let wheel = unsafe { ffi::GetMouseWheelMoveV() };
+        if wheel.x != 0.0 || wheel.y != 0.0 {
+            out.push(Pointer::Wheel { x, y, dx: -wheel.x * 60.0, dy: -wheel.y * 60.0 });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_type_in_text_mode_except_the_arrows() {
+        assert!(text_key(K::KEY_EQUAL));
+        assert!(text_key(K::KEY_ENTER));
+        for arrow in [K::KEY_UP, K::KEY_DOWN, K::KEY_LEFT, K::KEY_RIGHT] {
+            assert!(!text_key(arrow));
+        }
+    }
+
+    #[test]
+    fn swapping_a_and_b_swaps_activate_and_back() {
+        let mut pad = RawPad::default();
+        pad.set(Button::A);
+        let mut held = Vec::new();
+        held_of(&pad, false, &mut held);
+        assert_eq!(held, [Held::Activate]);
+        held.clear();
+        held_of(&pad, true, &mut held);
+        assert_eq!(held, [Held::Back]);
+    }
+
+    #[test]
+    fn directions_repeat_and_buttons_do_not() {
+        let mut r = Repeater::default();
+        let down = [Held::Move(Dir::Down), Held::Activate];
+        let mut out = Vec::new();
+        r.step(&down, 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
+        out.clear();
+        for _ in 0..30 {
+            r.step(&down, 0.02, &mut out);
+        }
+        assert!(out.len() >= 2 && out.iter().all(|a| *a == Action::Move(Dir::Down)), "{out:?}");
+    }
+}
