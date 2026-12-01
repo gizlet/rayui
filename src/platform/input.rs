@@ -142,14 +142,19 @@ impl RawPad {
         self.buttons[b as usize] = true;
     }
 
+    /// Sets axis `slot` to `value` unless another controller already holds it further.
+    pub fn merge_axis(&mut self, slot: usize, value: f32) {
+        if value.abs() > self.axes[slot].abs() {
+            self.axes[slot] = value;
+        }
+    }
+
     fn merge(&mut self, other: &RawPad) {
         for (a, b) in self.buttons.iter_mut().zip(other.buttons) {
             *a |= b;
         }
-        for (a, b) in self.axes.iter_mut().zip(other.axes) {
-            if b.abs() > a.abs() {
-                *a = b;
-            }
+        for (slot, b) in other.axes.into_iter().enumerate() {
+            self.merge_axis(slot, b);
         }
         if self.name.is_none() {
             self.name.clone_from(&other.name);
@@ -616,6 +621,11 @@ mod tests {
         }
         assert!(pad.down(Button::A));
         assert_eq!(pad.name.as_deref(), Some("one"));
+        // An idle stick on a later controller does not cancel an earlier one.
+        let mut pad = RawPad::default();
+        pad.merge_axis(1, 0.9);
+        pad.merge_axis(1, 0.0);
+        assert_eq!(pad.axes[1], 0.9);
     }
 
     #[test]

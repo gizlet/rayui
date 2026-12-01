@@ -37,8 +37,33 @@ fn local_time() -> Option<(u8, u8)> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn local_time() -> Option<(u8, u8)> {
+    /// Win32's SYSTEMTIME.
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(time: *mut SystemTime);
+    }
+    let mut t = SystemTime::default();
+    // The local time, with the time zone and daylight saving applied.
+    unsafe { GetLocalTime(&mut t) };
+    Some((t.hour as u8, t.minute as u8))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_time() -> Option<(u8, u8)> {
+    // No time zone to read here: UTC.
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     Some(((secs / 3600 % 24) as u8, (secs / 60 % 60) as u8))
 }
