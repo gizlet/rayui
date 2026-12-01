@@ -259,7 +259,7 @@ pub fn run<A: App>(app: A) {
     let fonts = Fonts::new(seed.iter().map(String::as_str));
     let theme = app.theme();
     let now = unsafe { ffi::GetTime() };
-    let mut runner = Runner {
+    let runner = Runner {
         app,
         rt: Runtime::new(),
         painter: Painter::new(fonts, theme),
@@ -281,6 +281,7 @@ pub fn run<A: App>(app: A) {
     }
     #[cfg(not(target_os = "emscripten"))]
     {
+        let mut runner = runner;
         while !runner.quit && !unsafe { ffi::WindowShouldClose() } {
             if !runner.frame() {
                 unsafe { ffi::PollInputEvents() };

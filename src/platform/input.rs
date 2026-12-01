@@ -355,6 +355,34 @@ impl KeyGate {
     }
 }
 
+/// Buttons held on a host's virtual controller, one bit per [`Button`] index.
+pub static VIRTUAL_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Buttons pressed since the last frame, so a tap released before the next
+/// frame still counts as held for one frame.
+static VIRTUAL_TAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The virtual buttons to treat as held this frame; clears the taps.
+fn virtual_buttons() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    VIRTUAL_BUTTONS.load(Relaxed) | VIRTUAL_TAPS.swap(0, Relaxed)
+}
+
+/// Presses (`down` != 0) or releases a virtual controller button by its
+/// [`Button`] index. The web page calls it as `Module._rayui_virtual_button`.
+#[cfg_attr(target_os = "emscripten", no_mangle)]
+pub extern "C" fn rayui_virtual_button(index: u32, down: i32) {
+    if index as usize >= BUTTONS {
+        return;
+    }
+    let bit = 1 << index;
+    if down != 0 {
+        VIRTUAL_BUTTONS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        VIRTUAL_TAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        VIRTUAL_BUTTONS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Turns held controls into actions: one on press, then repeats for directions.
 #[derive(Default)]
 struct Repeater {
@@ -483,8 +511,16 @@ impl Controls {
             false
         };
         if !own {
-            if let Some((i, name)) = raylib_pads().into_iter().next() {
-                pad = raylib_pad(i, name);
+            // Every connected controller counts, not only the first.
+            for (i, name) in raylib_pads() {
+                pad.merge(&raylib_pad(i, name));
+            }
+        }
+        // The web page's on-screen handheld is a controller too.
+        let virtual_buttons = virtual_buttons();
+        for b in Button::ALL {
+            if virtual_buttons & (1 << b as u32) != 0 {
+                pad.set(b);
             }
         }
 
@@ -558,6 +594,28 @@ mod tests {
         // Enter that opened the keyboard does not type into it.
         gate.update(true, &[enter]);
         assert!(!gate.allows(enter));
+    }
+
+    #[test]
+    fn a_virtual_tap_between_frames_counts_once() {
+        rayui_virtual_button(Button::Down as u32, 1);
+        rayui_virtual_button(Button::Down as u32, 0);
+        let bit = 1 << Button::Down as u32;
+        assert_eq!(virtual_buttons() & bit, bit, "held for the next frame");
+        assert_eq!(virtual_buttons() & bit, 0, "and released after it");
+    }
+
+    #[test]
+    fn a_second_controller_counts() {
+        let idle = RawPad { name: Some("one".into()), ..RawPad::default() };
+        let mut active = RawPad::default();
+        active.set(Button::A);
+        let mut pad = RawPad::default();
+        for p in [idle, active] {
+            pad.merge(&p);
+        }
+        assert!(pad.down(Button::A));
+        assert_eq!(pad.name.as_deref(), Some("one"));
     }
 
     #[test]

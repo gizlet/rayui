@@ -46,6 +46,9 @@ const TOAST_FADE: f64 = 0.3;
 pub struct Runtime {
     pub focus: Option<Id>,
     focus_rect: Option<Rect>,
+    /// Where the focus sits within its scrolling content, to notice when a
+    /// layout change moves it.
+    focus_content: Option<Rect>,
     /// The root (page) the focus was on.
     focus_root: Option<Id>,
     focus_at: f64,
@@ -136,6 +139,7 @@ impl Runtime {
             self.focus_at = now;
         }
         self.focus_rect = Some(n.rect);
+        self.focus_content = Some(self.content_rect(layout, i));
         self.focus_root = layout.nodes.first().map(|r| r.id);
         for a in layout.scope(i) {
             if layout.nodes[a].el.focus_scope {
@@ -144,12 +148,34 @@ impl Runtime {
         }
     }
 
+    /// Node `i`'s rectangle with its scrolling ancestors' offsets undone.
+    fn content_rect<M>(&self, layout: &Layout<M>, i: usize) -> Rect {
+        let mut r = layout.nodes[i].rect;
+        let mut at = layout.nodes[i].scroller;
+        while let Some(s) = at {
+            let id = layout.nodes[s].id;
+            let d = self.offset(id);
+            match layout.scrolls.get(&id).map(|info| info.axis) {
+                Some(crate::element::Axis::Row) => r.x += d,
+                _ => r.y += d,
+            }
+            at = layout.nodes[s].scroller;
+        }
+        r
+    }
+
     /// Keeps the focus on an element that can take it: the one it was on,
     /// the one a scope remembers, an autofocus element, the nearest to where
     /// it was, or the first.
     pub fn validate_focus<M>(&mut self, layout: &Layout<M>, now: f64) -> Option<usize> {
         let focusable = layout.focusable();
         if let Some(i) = self.focus.and_then(|id| focusable.iter().copied().find(|&i| layout.nodes[i].id == id)) {
+            // Scrolling moves it on screen; a reflow or an insertion moves it in
+            // its content, and may have taken it out of view.
+            let content = self.content_rect(layout, i);
+            if self.focus_content.is_some_and(|r| (r.x - content.x).abs() > 0.5 || (r.y - content.y).abs() > 0.5) {
+                self.reveal = true;
+            }
             self.set_focus(layout, i, now);
             return Some(i);
         }
@@ -903,6 +929,31 @@ mod tests {
         let sheet = l.nodes.iter().find(|n| matches!(n.el.widget, Widget::Surface { .. })).unwrap().rect;
         assert!(rt.process(&l, &click(sheet.x + 30.0, sheet.y + 30.0), &theme, 0.0).is_empty());
         assert!(l.focusable().iter().all(|&i| !matches!(l.nodes[i].el.widget, Widget::Scrim)));
+    }
+
+    #[test]
+    fn a_retained_focus_moved_by_an_insertion_is_scrolled_back_into_view() {
+        use crate::element::Size;
+        let view = |extra: usize| -> Element<Msg> {
+            column(
+                (0..extra)
+                    .map(|i| button(format!("new {i}")).key(("new", i)))
+                    .chain([button("kept").on_press(Msg::Press(1)).key("kept").height(Size::Fixed(60.0))])
+                    .map(|b| b.height(Size::Fixed(60.0))),
+            )
+            .scroll()
+            .fill()
+        };
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let before = view(0);
+        let l = lay(&before, 400.0, 300.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        let after = view(10);
+        let l = lay(&after, 400.0, 300.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        let s = rt.scroll[&l.nodes[0].id];
+        assert!(s.target >= 660.0 - 300.0, "scrolled to the kept button: {s:?}");
     }
 
     #[test]

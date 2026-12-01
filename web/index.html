@@ -145,14 +145,14 @@
           <button data-mode="portrait" aria-pressed="false">Portrait</button>
         </div>
         <div class="device" data-mode="handheld">
-          <div class="shoulder"><button data-key="81">L</button><button data-key="69">R</button></div>
+          <div class="shoulder"><button data-btn="8">L</button><button data-btn="9">R</button></div>
           <div class="side">
             <div class="dpad" aria-label="D-pad">
-              <button class="u" data-key="38" aria-label="Up">▲</button><button class="l" data-key="37" aria-label="Left">◀</button>
+              <button class="u" data-btn="0" aria-label="Up">▲</button><button class="l" data-btn="2" aria-label="Left">◀</button>
               <span class="c"></span>
-              <button class="r" data-key="39" aria-label="Right">▶</button><button class="d" data-key="40" aria-label="Down">▼</button>
+              <button class="r" data-btn="3" aria-label="Right">▶</button><button class="d" data-btn="1" aria-label="Down">▼</button>
             </div>
-            <div class="meta"><button data-key="189" aria-label="Select"></button></div>
+            <div class="meta"><button data-btn="12" aria-label="Select"></button></div>
           </div>
           <div class="bezel">
             <div class="screen">
@@ -162,10 +162,10 @@
           </div>
           <div class="side">
             <div class="face">
-              <button class="x" data-key="73">X</button><button class="y" data-key="85">Y</button>
-              <button class="a" data-key="13">A</button><button class="b" data-key="27">B</button>
+              <button class="x" data-btn="6">X</button><button class="y" data-btn="7">Y</button>
+              <button class="a" data-btn="4">A</button><button class="b" data-btn="5">B</button>
             </div>
-            <div class="meta"><button data-key="187" aria-label="Start"></button></div>
+            <div class="meta"><button data-btn="13" aria-label="Start"></button></div>
           </div>
         </div>
         <div class="keys">
@@ -223,10 +223,13 @@ rayui = { git = <span class="s">"https://github.com/gizlet/rayui"</span>, tag = 
 
   <script>
     var canvas = document.getElementById('canvas');
+    var pageTitle = document.title;
     var Module = {
       canvas: canvas,
       setStatus: function (t) { if (t) document.getElementById('status').textContent = t.replace(/\(.*\)/, '').trim() || 'Loading the gallery…'; },
       onRuntimeInitialized: function () {
+        // raylib names the page after the window; keep the page's own title.
+        setTimeout(function () { document.title = pageTitle; }, 0);
         var l = document.getElementById('loading');
         l.style.opacity = 0; setTimeout(function () { l.remove(); }, 300);
         canvas.focus({ preventScroll: true });
@@ -245,18 +248,14 @@ rayui = { git = <span class="s">"https://github.com/gizlet/rayui"</span>, tag = 
       });
     });
 
-    // The handheld's buttons press the matching keys.
-    function key(type, code) {
-      var e = new KeyboardEvent(type, { bubbles: true, cancelable: true });
-      Object.defineProperty(e, 'keyCode', { get: function () { return code; } });
-      Object.defineProperty(e, 'which', { get: function () { return code; } });
-      window.dispatchEvent(e);
-    }
-    document.querySelectorAll('[data-key]').forEach(function (b) {
-      var code = +b.dataset.key;
-      var up = function () { if (b.classList.contains('down')) { b.classList.remove('down'); key('keyup', code); } };
-      b.addEventListener('pointerdown', function (e) { e.preventDefault(); b.classList.add('down'); key('keydown', code); });
-      b.addEventListener('pointerup', up); b.addEventListener('pointerleave', up);
+    // The handheld's buttons are a controller: they reach the app as buttons,
+    // so A still presses keys on the on-screen keyboard instead of submitting.
+    document.querySelectorAll('[data-btn]').forEach(function (b) {
+      var index = +b.dataset.btn;
+      var press = function (down) { if (Module._rayui_virtual_button) Module._rayui_virtual_button(index, down ? 1 : 0); };
+      var up = function () { if (b.classList.contains('down')) { b.classList.remove('down'); press(false); } };
+      b.addEventListener('pointerdown', function (e) { e.preventDefault(); b.classList.add('down'); press(true); });
+      b.addEventListener('pointerup', up); b.addEventListener('pointerleave', up); b.addEventListener('pointercancel', up);
     });
 
     // While the demo has the keyboard, the arrows and space drive it instead of scrolling the page.
