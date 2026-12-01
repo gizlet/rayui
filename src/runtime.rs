@@ -46,9 +46,10 @@ const TOAST_FADE: f64 = 0.3;
 pub struct Runtime {
     pub focus: Option<Id>,
     focus_rect: Option<Rect>,
-    /// Where the focus sits within its scrolling content, to notice when a
-    /// layout change moves it.
-    focus_content: Option<Rect>,
+    /// Where the focus sits within its scrolling content and how big its
+    /// scrollers' viewports are, to notice when a layout change may have
+    /// taken it out of view.
+    focus_geometry: Option<(Rect, Vec<(f32, f32)>)>,
     /// The root (page) the focus was on.
     focus_root: Option<Id>,
     focus_at: f64,
@@ -139,13 +140,25 @@ impl Runtime {
             self.focus_at = now;
         }
         self.focus_rect = Some(n.rect);
-        self.focus_content = Some(self.content_rect(layout, i));
+        self.focus_geometry = Some(self.focus_geometry(layout, i));
         self.focus_root = layout.nodes.first().map(|r| r.id);
         for a in layout.scope(i) {
             if layout.nodes[a].el.focus_scope {
                 self.scope_focus.insert(layout.nodes[a].id, n.id);
             }
         }
+    }
+
+    /// Node `i` in its scrolling content, and its scrollers' viewport sizes.
+    fn focus_geometry<M>(&self, layout: &Layout<M>, i: usize) -> (Rect, Vec<(f32, f32)>) {
+        let mut viewports = Vec::new();
+        let mut at = layout.nodes[i].scroller;
+        while let Some(s) = at {
+            let vp = layout.nodes[s].rect.inset(layout.nodes[s].el.padding);
+            viewports.push((vp.w, vp.h));
+            at = layout.nodes[s].scroller;
+        }
+        (self.content_rect(layout, i), viewports)
     }
 
     /// Node `i`'s rectangle with its scrolling ancestors' offsets undone.
@@ -172,8 +185,8 @@ impl Runtime {
         if let Some(i) = self.focus.and_then(|id| focusable.iter().copied().find(|&i| layout.nodes[i].id == id)) {
             // Scrolling moves it on screen; a reflow or an insertion moves it in
             // its content, and may have taken it out of view.
-            let content = self.content_rect(layout, i);
-            if self.focus_content.is_some_and(|r| (r.x - content.x).abs() > 0.5 || (r.y - content.y).abs() > 0.5) {
+            let geometry = self.focus_geometry(layout, i);
+            if self.focus_geometry.as_ref().is_some_and(|old| !same_geometry(old, &geometry)) {
                 self.reveal = true;
             }
             self.set_focus(layout, i, now);
@@ -691,6 +704,17 @@ impl Runtime {
     }
 }
 
+fn same_geometry(a: &(Rect, Vec<(f32, f32)>), b: &(Rect, Vec<(f32, f32)>)) -> bool {
+    let near = |x: f32, y: f32| (x - y).abs() <= 0.5;
+    let (ra, rb) = (a.0, b.0);
+    near(ra.x, rb.x)
+        && near(ra.y, rb.y)
+        && near(ra.w, rb.w)
+        && near(ra.h, rb.h)
+        && a.1.len() == b.1.len()
+        && a.1.iter().zip(&b.1).all(|(p, q)| near(p.0, q.0) && near(p.1, q.1))
+}
+
 fn theme_ease(t: f32) -> f32 {
     crate::theme::Easing::Out.apply(t)
 }
@@ -954,6 +978,25 @@ mod tests {
         rt.process(&l, &Input::default(), &theme, 0.0);
         let s = rt.scroll[&l.nodes[0].id];
         assert!(s.target >= 660.0 - 300.0, "scrolled to the kept button: {s:?}");
+    }
+
+    #[test]
+    fn a_retained_focus_is_revealed_when_its_scroller_shrinks() {
+        let el: Element<Msg> = column(
+            (0..5).map(|i| button(format!("{i}")).on_press(Msg::Press(i)).height(crate::element::Size::Fixed(60.0))),
+        )
+        .scroll()
+        .fill();
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let l = lay(&el, 400.0, 300.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down); 4]), &theme, 0.0);
+        let id = l.nodes[0].id;
+        // The last row (y 240–300) fits the 300-unit viewport.
+        assert_eq!(rt.scroll[&id].target, 0.0);
+        let l = lay(&el, 400.0, 200.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        assert!(rt.scroll[&id].target >= 100.0, "{:?}", rt.scroll[&id]);
     }
 
     #[test]
