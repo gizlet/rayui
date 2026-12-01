@@ -1,0 +1,1093 @@
+//! What persists between frames, and what the input does to the tree.
+//!
+//! Each frame the app's element tree is laid out, then [`Runtime::process`]
+//! applies the input to it: it moves the focus, scrolls, tracks the hovered
+//! and pressed elements and collects the messages the elements send. The
+//! runtime keeps the focus, scroll positions and animated values by element
+//! [`Id`], and draws the tree with each element's states.
+
+use crate::element::{Element, Id, Layer, Trailing, Widget};
+use crate::focus::navigate;
+use crate::geom::{approach, Dir, Rect};
+use crate::layout::Layout;
+use crate::paint::Painter;
+use crate::platform::input::{Action, Input, Pointer};
+use crate::platform::sound::Sfx;
+use crate::platform::status::Status;
+use crate::shell::{Glyph, Hint, Strings, TOAST_SECONDS};
+use crate::theme::{States, Theme};
+use crate::widgets::{draw, DrawCx};
+use std::collections::HashMap;
+
+/// How the user drives the interface right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMode {
+    /// Buttons and keys: the focus is shown.
+    Pad,
+    /// A mouse or a finger: the focus is hidden, hovered and pressed states show.
+    Pointer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollState {
+    pub offset: f32,
+    pub target: f32,
+    /// Logical units per second, for flinging once touch screens are read.
+    pub velocity: f32,
+    pub max: f32,
+}
+
+/// Seconds a focus "pop" lasts.
+const POP_SECONDS: f64 = 0.22;
+/// Fade-out of a toast.
+const TOAST_FADE: f64 = 0.3;
+
+#[derive(Default)]
+pub struct Runtime {
+    pub focus: Option<Id>,
+    focus_rect: Option<Rect>,
+    /// Where the focus sits within its scrolling content and how big its
+    /// scrollers' viewports are, to notice when a layout change may have
+    /// taken it out of view.
+    focus_geometry: Option<(Rect, Vec<(f32, f32)>)>,
+    /// The root (page) the focus was on.
+    focus_root: Option<Id>,
+    focus_at: f64,
+    pub mode: Option<InputMode>,
+    hovered: Option<Id>,
+    pressed: Option<(Id, u32)>,
+    pub scroll: HashMap<Id, ScrollState>,
+    anim: HashMap<Id, f32>,
+    seen: HashMap<Id, f64>,
+    scope_focus: HashMap<Id, Id>,
+    reveal: bool,
+    sounds: Vec<Sfx>,
+}
+
+fn slider_value(w: &Widget) -> Option<f32> {
+    match w {
+        Widget::Slider { value } => Some(*value),
+        Widget::ListRow { trailing: Trailing::Slider(v, _), .. } => Some(*v),
+        _ => None,
+    }
+}
+
+/// The slider's track, left and right, in a widget at `r`.
+fn slider_track(w: &Widget, r: Rect, theme: &Theme) -> Option<(f32, f32)> {
+    match w {
+        Widget::Slider { .. } => Some((r.x + 14.0, r.right() - 14.0)),
+        Widget::ListRow { trailing: Trailing::Slider(..), .. } => {
+            let right = r.right() - theme.density.padding;
+            let bw = (r.w * 0.42).min(340.0);
+            Some((right - bw, right - 12.0))
+        }
+        _ => None,
+    }
+}
+
+/// The value an animated widget moves toward.
+fn anim_target(w: &Widget) -> Option<f32> {
+    match w {
+        Widget::Switch(on) | Widget::ListRow { trailing: Trailing::Switch(on), .. } => {
+            Some(if *on { 1.0 } else { 0.0 })
+        }
+        Widget::Tab { selected, .. } => Some(if *selected { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// Whether a widget moves by itself.
+fn live(w: &Widget) -> bool {
+    matches!(
+        w,
+        Widget::Spinner | Widget::Field { cursor: true, .. } | Widget::ListRow { trailing: Trailing::Spinner, .. }
+    )
+}
+
+/// Sets the sizes of the shell's parts from the density.
+pub(crate) fn apply_density<M>(el: &mut Element<M>, theme: &Theme) {
+    if let Some(part) = el.shell {
+        part.apply(el, &theme.density);
+    }
+    for c in &mut el.children {
+        apply_density(c, theme);
+    }
+}
+
+impl Runtime {
+    pub fn new() -> Runtime {
+        Runtime::default()
+    }
+
+    /// The current scroll offset of a container, for layout.
+    pub fn offset(&self, id: Id) -> f32 {
+        self.scroll.get(&id).map_or(0.0, |s| s.offset)
+    }
+
+    pub fn mode(&self) -> InputMode {
+        self.mode.unwrap_or(InputMode::Pad)
+    }
+
+    /// Sounds to play for what happened since the last call.
+    pub fn take_sounds(&mut self) -> Vec<Sfx> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    fn set_focus<M>(&mut self, layout: &Layout<M>, i: usize, now: f64) {
+        let n = &layout.nodes[i];
+        if self.focus != Some(n.id) {
+            self.focus = Some(n.id);
+            self.focus_at = now;
+        }
+        self.focus_rect = Some(n.rect);
+        self.focus_geometry = Some(self.focus_geometry(layout, i));
+        self.focus_root = layout.nodes.first().map(|r| r.id);
+        for a in layout.scope(i) {
+            if layout.nodes[a].el.focus_scope {
+                self.scope_focus.insert(layout.nodes[a].id, n.id);
+            }
+        }
+    }
+
+    /// Node `i` in its scrolling content, and its scrollers' viewport sizes.
+    fn focus_geometry<M>(&self, layout: &Layout<M>, i: usize) -> (Rect, Vec<(f32, f32)>) {
+        let mut viewports = Vec::new();
+        let mut at = layout.nodes[i].scroller;
+        while let Some(s) = at {
+            let vp = layout.nodes[s].rect.inset(layout.nodes[s].el.padding);
+            viewports.push((vp.w, vp.h));
+            at = layout.nodes[s].scroller;
+        }
+        (self.content_rect(layout, i), viewports)
+    }
+
+    /// Node `i`'s rectangle with its scrolling ancestors' offsets undone.
+    fn content_rect<M>(&self, layout: &Layout<M>, i: usize) -> Rect {
+        let mut r = layout.nodes[i].rect;
+        let mut at = layout.nodes[i].scroller;
+        while let Some(s) = at {
+            let id = layout.nodes[s].id;
+            let d = self.offset(id);
+            match layout.scrolls.get(&id).map(|info| info.axis) {
+                Some(crate::element::Axis::Row) => r.x += d,
+                _ => r.y += d,
+            }
+            at = layout.nodes[s].scroller;
+        }
+        r
+    }
+
+    /// Keeps the focus on an element that can take it: the one it was on,
+    /// the one a scope remembers, an autofocus element, the nearest to where
+    /// it was, or the first.
+    pub fn validate_focus<M>(&mut self, layout: &Layout<M>, now: f64) -> Option<usize> {
+        let focusable = layout.focusable();
+        if let Some(i) = self.focus.and_then(|id| focusable.iter().copied().find(|&i| layout.nodes[i].id == id)) {
+            // Scrolling moves it on screen; a reflow or an insertion moves it in
+            // its content, and may have taken it out of view.
+            let geometry = self.focus_geometry(layout, i);
+            if self.focus_geometry.as_ref().is_some_and(|old| !same_geometry(old, &geometry)) {
+                self.reveal = true;
+            }
+            self.set_focus(layout, i, now);
+            return Some(i);
+        }
+        let range = layout.active_range();
+        // The outermost scope first: the page or dialog remembers where the focus
+        // last was anywhere inside it, which an inner sibling scope cannot.
+        let remembered = range.filter(|&i| layout.nodes[i].el.focus_scope).find_map(|s| {
+            let want = self.scope_focus.get(&layout.nodes[s].id)?;
+            focusable.iter().copied().find(|&i| layout.nodes[i].id == *want && (s..layout.nodes[s].end).contains(&i))
+        });
+        let auto = || focusable.iter().copied().find(|&i| layout.nodes[i].el.autofocus);
+        let nearest = || {
+            let r = self.focus_rect?;
+            focusable.iter().copied().min_by(|&a, &b| {
+                let d = |i: usize| {
+                    let n = layout.nodes[i].rect;
+                    (n.cx() - r.cx()).hypot(n.cy() - r.cy())
+                };
+                d(a).total_cmp(&d(b))
+            })
+        };
+        // Nearest to where it was only on the same page; a new page starts at its first element.
+        let same_page = self.focus_root.is_some() && self.focus_root == layout.nodes.first().map(|r| r.id);
+        let pick = remembered.or_else(auto).or_else(|| if same_page { nearest() } else { None });
+        let pick = pick.or_else(|| focusable.first().copied());
+        match pick {
+            Some(i) => {
+                self.set_focus(layout, i, now);
+                self.reveal = true;
+            }
+            None => self.focus = None,
+        }
+        pick
+    }
+
+    /// Applies one frame of input to the laid-out tree; returns the messages sent.
+    pub fn process<M: Clone>(&mut self, layout: &Layout<M>, input: &Input, theme: &Theme, now: f64) -> Vec<M> {
+        let mut msgs = Vec::new();
+        for (id, info) in &layout.scrolls {
+            let s = self.scroll.entry(*id).or_default();
+            s.max = info.max_offset();
+        }
+        let mut focus = self.validate_focus(layout, now);
+        for &action in &input.actions {
+            let was_pointer = self.mode == Some(InputMode::Pointer);
+            self.mode = Some(InputMode::Pad);
+            match action {
+                Action::Move(dir) => {
+                    if let Some(i) = focus {
+                        let el = layout.nodes[i].el;
+                        if dir.horizontal() && (el.on.change.is_some() || el.on.adjust.is_some()) {
+                            self.adjust(layout, i, dir.sign(), &mut msgs);
+                            continue;
+                        }
+                    }
+                    if was_pointer && focus.is_some() {
+                        // The first press after the mouse shows where the focus is.
+                        self.reveal = true;
+                        continue;
+                    }
+                    let candidates = layout.focusable();
+                    let from = focus.map(|i| layout.nodes[i].rect);
+                    let to = match from {
+                        Some(r) => {
+                            let rects: Vec<Rect> = candidates.iter().map(|&i| layout.nodes[i].rect).collect();
+                            navigate(r, dir, &rects).map(|k| candidates[k])
+                        }
+                        None => candidates.first().copied(),
+                    };
+                    if let Some(to) = to {
+                        self.set_focus(layout, to, now);
+                        focus = Some(to);
+                        self.reveal = true;
+                        self.sounds.push(Sfx::Move);
+                    } else {
+                        // Nothing more that way: show the rest of the content.
+                        self.scroll_on(layout, focus, dir);
+                    }
+                }
+                Action::Adjust(steps) => {
+                    if let Some(i) = focus {
+                        self.adjust(layout, i, steps, &mut msgs);
+                    }
+                }
+                Action::Activate => {
+                    if let Some((m, _)) = focus.and_then(|i| layout.nodes[i].el.on.press.as_ref()) {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Confirm);
+                    }
+                }
+                Action::Secondary => {
+                    if let Some((m, _)) = focus.and_then(|i| layout.nodes[i].el.on.secondary.as_ref()) {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Confirm);
+                    }
+                }
+                Action::Back => {
+                    if let Some((m, _)) = self.scope_handler(layout, focus, |e| e.on.back.as_ref()) {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Back);
+                    }
+                }
+                Action::Page(d) => {
+                    if let Some((f, _)) = self.scope_handler(layout, focus, |e| e.on.page.as_ref()) {
+                        msgs.push(f(d));
+                        self.sounds.push(Sfx::Move);
+                    }
+                }
+                Action::Tertiary => {
+                    if let Some((m, _)) = self.scope_handler(layout, focus, |e| e.on.tertiary.as_ref()) {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Confirm);
+                    }
+                }
+                Action::Menu => {
+                    if let Some((m, _)) = self.scope_handler(layout, focus, |e| e.on.menu.as_ref()) {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Confirm);
+                    }
+                }
+                Action::Select => {}
+            }
+        }
+        if !input.text.is_empty() {
+            let range = layout.active_range();
+            if let Some(f) = range
+                .clone()
+                .rev()
+                .filter(|&i| layout.reachable(i, &range))
+                .find_map(|i| layout.nodes[i].el.on.text.as_ref())
+            {
+                msgs.extend(input.text.iter().cloned().map(|t| f(t)));
+            }
+        }
+        for &p in &input.pointer {
+            self.pointer(layout, p, theme, now, &mut msgs);
+        }
+        if self.reveal && self.mode() == InputMode::Pad {
+            self.reveal_focus(layout, focus);
+        }
+        self.reveal = false;
+        msgs
+    }
+
+    fn adjust<M: Clone>(&mut self, layout: &Layout<M>, i: usize, steps: f32, msgs: &mut Vec<M>) {
+        let el = layout.nodes[i].el;
+        if let (Some((f, step)), Some(v)) = (&el.on.change, slider_value(&el.widget)) {
+            let next = (v + steps * step).clamp(0.0, 1.0);
+            if (next - v).abs() > 1e-6 {
+                msgs.push(f(next));
+                self.sounds.push(Sfx::Move);
+            }
+        } else if let Some(f) = &el.on.adjust {
+            msgs.push(f(steps.signum() as i8));
+            self.sounds.push(Sfx::Move);
+        }
+    }
+
+    /// The nearest handler from the focus outward, or from the active layer's root.
+    fn scope_handler<'a, M, T>(
+        &self,
+        layout: &'a Layout<M>,
+        focus: Option<usize>,
+        get: impl Fn(&'a Element<M>) -> Option<&'a T>,
+    ) -> Option<&'a T> {
+        let range = layout.active_range();
+        let start = focus.unwrap_or(range.start);
+        if start >= layout.nodes.len() {
+            return None;
+        }
+        layout.scope(start).find_map(|i| get(layout.nodes[i].el))
+    }
+
+    fn pointer<M: Clone>(&mut self, layout: &Layout<M>, p: Pointer, theme: &Theme, now: f64, msgs: &mut Vec<M>) {
+        match p {
+            Pointer::Move { id, x, y } => {
+                self.mode = Some(InputMode::Pointer);
+                self.hovered = layout.hit(x, y).map(|i| layout.nodes[i].id);
+                if let Some((pid, pointer)) = self.pressed {
+                    if pointer == id {
+                        // A drag ends when its target is disabled or covered by a modal.
+                        match layout.index_of(pid).filter(|&i| layout.reachable(i, &layout.active_range())) {
+                            Some(i) => self.drag(layout, i, x, theme, msgs),
+                            None => self.pressed = None,
+                        }
+                    }
+                }
+            }
+            Pointer::Down { id, x, y } => {
+                self.mode = Some(InputMode::Pointer);
+                if let Some(i) = layout.hit(x, y) {
+                    self.pressed = Some((layout.nodes[i].id, id));
+                    if layout.nodes[i].el.takes_focus() {
+                        self.set_focus(layout, i, now);
+                    }
+                    self.drag(layout, i, x, theme, msgs);
+                }
+            }
+            Pointer::Up { id, x, y } => {
+                let Some((pid, pointer)) = self.pressed else { return };
+                if pointer != id {
+                    return;
+                }
+                self.pressed = None;
+                let Some(i) = layout.hit(x, y).filter(|&i| layout.nodes[i].id == pid) else { return };
+                let n = &layout.nodes[i];
+                if let (Some(f), Widget::Tab { index, .. }) = (&n.el.on.select, &n.el.widget) {
+                    msgs.push(f(*index));
+                    self.sounds.push(Sfx::Move);
+                } else if slider_value(&n.el.widget).is_some() && n.el.on.change.is_some() {
+                    self.sounds.push(Sfx::Move);
+                } else if let (Some(f), None) = (&n.el.on.adjust, &n.el.on.press) {
+                    // A click on a choice steps it: back on its left half, on elsewhere.
+                    msgs.push(f(if x < n.rect.x + n.rect.w * 0.5 { -1 } else { 1 }));
+                    self.sounds.push(Sfx::Move);
+                } else if let Some(m) = &n.el.on.tap {
+                    msgs.push(m.clone());
+                    self.sounds.push(Sfx::Back);
+                } else if let Some((m, _)) = &n.el.on.press {
+                    msgs.push(m.clone());
+                    self.sounds.push(Sfx::Confirm);
+                }
+            }
+            Pointer::Wheel { x, y, dx, dy } => {
+                if let Some(i) = layout.scroller_at(x, y) {
+                    let info = layout.scrolls.get(&layout.nodes[i].id);
+                    let d = match info.map(|s| s.axis) {
+                        Some(crate::element::Axis::Row) if dx != 0.0 => dx,
+                        Some(crate::element::Axis::Row) => dy,
+                        _ => dy,
+                    };
+                    let s = self.scroll.entry(layout.nodes[i].id).or_default();
+                    s.target = (s.target + d).clamp(0.0, s.max);
+                }
+            }
+        }
+    }
+
+    /// A pressed or dragged slider follows the pointer.
+    fn drag<M: Clone>(&mut self, layout: &Layout<M>, i: usize, x: f32, theme: &Theme, msgs: &mut Vec<M>) {
+        let n = &layout.nodes[i];
+        let (Some((f, _)), Some((x0, x1)), Some(v)) =
+            (&n.el.on.change, slider_track(&n.el.widget, n.rect, theme), slider_value(&n.el.widget))
+        else {
+            return;
+        };
+        let next = ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+        if (next - v).abs() > 1e-4 {
+            msgs.push(f(next));
+        }
+    }
+
+    /// Scrolls the nearest container of node `i` that can still move toward `dir`.
+    /// Scrolls the nearest container of the focus that can still move toward
+    /// `dir`; with no focus or none of its own, the topmost scroller of the
+    /// active layer (a dialog's long text, a page of text). True when one moved.
+    fn scroll_on<M>(&mut self, layout: &Layout<M>, focus: Option<usize>, dir: Dir) -> bool {
+        let mut at = focus.and_then(|i| layout.nodes[i].scroller);
+        while let Some(s) = at {
+            if self.scroll_by(layout, s, dir) {
+                return true;
+            }
+            at = layout.nodes[s].scroller;
+        }
+        let range = layout.active_range();
+        range.clone().rev().any(|s| layout.nodes[s].el.scroll && self.scroll_by(layout, s, dir))
+    }
+
+    /// Scrolls container `s` a step toward `dir` when it can; true when it moved.
+    fn scroll_by<M>(&mut self, layout: &Layout<M>, s: usize, dir: Dir) -> bool {
+        let node = &layout.nodes[s];
+        let Some(info) = layout.scrolls.get(&node.id) else { return false };
+        let along = matches!(
+            (info.axis, dir.horizontal()),
+            (crate::element::Axis::Column, false) | (crate::element::Axis::Row, true)
+        );
+        let state = self.scroll.entry(node.id).or_default();
+        let next = (state.target + dir.sign() * info.viewport * 0.4).clamp(0.0, info.max_offset());
+        if along && (next - state.target).abs() > 0.5 {
+            state.target = next;
+            return true;
+        }
+        false
+    }
+
+    /// Scrolls the focus's containers so it is in view, with room for a neighbor.
+    fn reveal_focus<M>(&mut self, layout: &Layout<M>, focus: Option<usize>) {
+        let Some(i) = focus else { return };
+        let r = layout.nodes[i].rect;
+        // How far the inner containers' planned scrolling moves the focus.
+        let mut moved = (0.0, 0.0);
+        let mut at = layout.nodes[i].scroller;
+        while let Some(s) = at {
+            let node = &layout.nodes[s];
+            let Some(info) = layout.scrolls.get(&node.id).copied() else { break };
+            let vp = node.rect.inset(node.el.padding);
+            let state = self.scroll.entry(node.id).or_default();
+            let r = r.offset(moved.0, moved.1);
+            let (start, end, lo, hi) = match info.axis {
+                crate::element::Axis::Column => (r.y, r.bottom(), vp.y, vp.bottom()),
+                crate::element::Axis::Row => (r.x, r.right(), vp.x, vp.right()),
+            };
+            let before = state.offset;
+            let room = ((end - start) * 0.6).min((hi - lo) / 4.0).max(0.0);
+            // Positions are on screen at the current offset; the target is where it will be.
+            let shift = state.target - state.offset;
+            let (start, end) = (start - shift, end - shift);
+            if start < lo + room {
+                state.target -= lo + room - start;
+            } else if end > hi - room {
+                state.target += end - (hi - room);
+            }
+            state.target = state.target.clamp(0.0, info.max_offset());
+            // Scrolling this container by d moves the focus by -d for the containers outside it.
+            let d = state.target - before;
+            match info.axis {
+                crate::element::Axis::Column => moved.1 -= d,
+                crate::element::Axis::Row => moved.0 -= d,
+            }
+            at = node.scroller;
+        }
+    }
+
+    /// Advances scrolling and animated values; true while anything moves.
+    pub fn step<M>(&mut self, layout: &Layout<M>, theme: &Theme, now: f64, dt: f32) -> bool {
+        let mut moving = false;
+        let follow = theme.motion.follow;
+        for (id, info) in &layout.scrolls {
+            let s = self.scroll.entry(*id).or_default();
+            s.max = info.max_offset();
+            s.target = s.target.clamp(0.0, s.max);
+            let before = s.offset;
+            s.offset = approach(s.offset, s.target, follow, dt, 0.3).clamp(0.0, s.max.max(0.0));
+            s.velocity = if dt > 0.0 { (s.offset - before) / dt } else { 0.0 };
+            moving |= s.offset != s.target;
+        }
+        let mut alive = std::collections::HashSet::new();
+        for n in &layout.nodes {
+            if let Some(target) = anim_target(&n.el.widget) {
+                let v = self.anim.entry(n.id).or_insert(target);
+                *v = approach(*v, target, 18.0, dt, 0.01);
+                moving |= *v != target;
+            }
+            if n.el.appear || n.el.layer == Layer::Toast {
+                alive.insert(n.id);
+                let since = now - *self.seen.entry(n.id).or_insert(now);
+                let duration =
+                    if n.el.layer == Layer::Toast { TOAST_SECONDS + TOAST_FADE } else { theme.motion.medium as f64 };
+                moving |= since < duration;
+            }
+            // Only visible spinners and cursors keep the screen redrawing.
+            moving |= live(&n.el.widget) && !n.rect.intersect(&n.clip).is_empty();
+        }
+        self.seen.retain(|id, _| alive.contains(id));
+        moving || now - self.focus_at < POP_SECONDS
+    }
+
+    /// The hints for the focused element and its scopes, left to right.
+    pub fn hints<M>(&self, layout: &Layout<M>, strings: &Strings) -> Vec<Hint> {
+        let focus = self.focus.and_then(|id| layout.index_of(id));
+        let mut out = Vec::new();
+        let range = layout.active_range();
+        let start = focus.unwrap_or(range.start);
+        if start >= layout.nodes.len() {
+            return out;
+        }
+        let find = |get: &dyn Fn(&Element<M>) -> Option<Option<String>>| {
+            layout.scope(start).find_map(|i| get(layout.nodes[i].el))
+        };
+        let hint = |glyph, label: String| Hint { glyph, label };
+        if let Some(l) = find(&|e| e.on.page.as_ref().map(|p| p.1.clone())) {
+            out.push(hint(Glyph::Page, l.unwrap_or_else(|| strings.switch_tab.into())));
+        }
+        if let Some(l) = find(&|e| e.on.menu.as_ref().map(|m| Some(m.1.clone()))) {
+            out.push(hint(Glyph::Menu, l.unwrap_or_default()));
+        }
+        if let Some(l) = find(&|e| e.on.tertiary.as_ref().map(|m| Some(m.1.clone()))) {
+            out.push(hint(Glyph::Tertiary, l.unwrap_or_default()));
+        }
+        if let Some(el) = focus.map(|i| layout.nodes[i].el) {
+            if let Some((_, l)) = &el.on.secondary {
+                out.push(hint(Glyph::Secondary, l.clone()));
+            }
+            if el.on.change.is_some() || el.on.adjust.is_some() {
+                out.push(hint(Glyph::Adjust, strings.change.into()));
+            }
+        }
+        if let Some(l) = find(&|e| e.on.back.as_ref().map(|b| b.1.clone())) {
+            out.push(hint(Glyph::Back, l.unwrap_or_else(|| strings.back.into())));
+        }
+        if let Some((_, l)) = focus.and_then(|i| layout.nodes[i].el.on.press.as_ref()) {
+            out.push(hint(Glyph::Activate, l.clone().unwrap_or_else(|| strings.select.into())));
+        }
+        out
+    }
+
+    fn states<M>(&self, layout: &Layout<M>, i: usize, disabled: bool, now: f64) -> States {
+        let n = &layout.nodes[i];
+        let selected = self.focus == Some(n.id);
+        let pop = if selected { 1.0 - theme_ease(((now - self.focus_at) / POP_SECONDS) as f32) } else { 0.0 };
+        States {
+            hovered: self.hovered == Some(n.id) && self.mode() == InputMode::Pointer,
+            focused: selected && self.mode() == InputMode::Pad,
+            selected,
+            pressed: self.pressed.is_some_and(|(id, _)| id == n.id),
+            disabled,
+            pop,
+        }
+    }
+
+    /// The fade (0–1) and slide of an appearing element or toast, or None when it is gone.
+    fn appearance<M>(&self, layout: &Layout<M>, i: usize, theme: &Theme, now: f64) -> Option<(f32, f32)> {
+        let n = &layout.nodes[i];
+        let since = now - self.seen.get(&n.id).copied().unwrap_or(now);
+        let t = theme.motion.easing.apply((since / theme.motion.medium as f64) as f32);
+        if n.el.layer == Layer::Toast {
+            if since > TOAST_SECONDS + TOAST_FADE {
+                return None;
+            }
+            let out = (1.0 - ((since - TOAST_SECONDS) / TOAST_FADE) as f32).clamp(0.0, 1.0);
+            return Some((t.min(out), (1.0 - t) * 20.0));
+        }
+        Some((t, (1.0 - t) * 18.0))
+    }
+
+    /// Draws the tree: each node over its parent, the focused node over its
+    /// siblings, every layer over the ones before it.
+    pub fn draw<M>(
+        &self,
+        p: &mut Painter,
+        layout: &Layout<M>,
+        status: &Status,
+        hints: &[Hint],
+        swap_ab: bool,
+        now: f64,
+    ) {
+        let screen = layout.nodes.first().map_or(Rect::ZERO, |n| n.rect);
+        let theme = p.theme;
+        // (subtree end, opacity and origin to restore, whether a clip was pushed)
+        let mut restore: Vec<(usize, f32, (f32, f32))> = Vec::new();
+        let mut disabled_until: Option<usize> = None;
+        let mut deferred: Option<(usize, States)> = None;
+        let focus = self.focus.and_then(|id| layout.index_of(id));
+        let mut i = 0;
+        // A focused leaf is drawn after its siblings so its ring is on top; a
+        // focused container is drawn in place, under its children, and only
+        // its ring waits (`ring_only`).
+        let draw_node = |p: &mut Painter, k: usize, states: States, ring_only: bool| {
+            let n = &layout.nodes[k];
+            let clipped = n.clip != screen;
+            if clipped {
+                p.push_clip(n.clip);
+            }
+            let container = n.end > k + 1;
+            if !ring_only {
+                let states = if container { States { focused: false, ..states } } else { states };
+                let cx = DrawCx { states, anim: self.anim.get(&n.id).copied().unwrap_or(0.0), status, hints, swap_ab };
+                draw(p, &n.el.widget, n.rect, &cx);
+            }
+            // Containers made focusable get the plain focus ring.
+            let plain =
+                container || matches!(n.el.widget, Widget::None | Widget::Surface { .. } | Widget::Swatch { .. });
+            if states.focused && plain && (ring_only || !container) {
+                p.focus_ring(n.rect.x, n.rect.y, n.rect.w, n.rect.h, p.theme.shape.medium, states.pop);
+            }
+            if clipped {
+                p.pop_clip();
+            }
+        };
+        while i < layout.nodes.len() {
+            while restore.last().is_some_and(|(end, _, _)| *end <= i) {
+                let (_, o, origin) = restore.pop().unwrap();
+                p.opacity = o;
+                p.origin = origin;
+            }
+            if disabled_until.is_some_and(|end| end <= i) {
+                disabled_until = None;
+            }
+            let n = &layout.nodes[i];
+            if n.el.layer != Layer::Normal {
+                if let Some((k, s)) = deferred.take() {
+                    draw_node(p, k, s, layout.nodes[k].end > k + 1);
+                }
+            }
+            if n.clip.is_empty() || n.rect.intersect(&n.clip.grow(24.0)).is_empty() && n.end == i + 1 {
+                i = if n.clip.is_empty() { n.end } else { i + 1 };
+                continue;
+            }
+            if n.el.appear || n.el.layer == Layer::Toast {
+                match self.appearance(layout, i, &theme, now) {
+                    None => {
+                        i = n.end;
+                        continue;
+                    }
+                    Some((fade, slide)) => {
+                        restore.push((n.end, p.opacity, p.origin));
+                        p.opacity *= fade;
+                        p.origin.1 += slide;
+                    }
+                }
+            }
+            if n.el.disabled && disabled_until.is_none() {
+                disabled_until = Some(n.end);
+            }
+            let states = self.states(layout, i, disabled_until.is_some(), now);
+            if Some(i) == focus && states.focused {
+                if n.end > i + 1 {
+                    draw_node(p, i, states, false);
+                }
+                deferred = Some((i, states));
+            } else {
+                draw_node(p, i, states, false);
+            }
+            i += 1;
+        }
+        if let Some((k, s)) = deferred.take() {
+            draw_node(p, k, s, layout.nodes[k].end > k + 1);
+        }
+        p.opacity = 1.0;
+        p.origin = (0.0, 0.0);
+    }
+
+    /// Whether a text field takes the keyboard now.
+    pub fn text_mode<M>(&self, layout: &Layout<M>) -> bool {
+        let range = layout.active_range();
+        range.clone().any(|i| layout.nodes[i].el.on.text.is_some() && layout.reachable(i, &range))
+    }
+}
+
+fn same_geometry(a: &(Rect, Vec<(f32, f32)>), b: &(Rect, Vec<(f32, f32)>)) -> bool {
+    let near = |x: f32, y: f32| (x - y).abs() <= 0.5;
+    let (ra, rb) = (a.0, b.0);
+    near(ra.x, rb.x)
+        && near(ra.y, rb.y)
+        && near(ra.w, rb.w)
+        && near(ra.h, rb.h)
+        && a.1.len() == b.1.len()
+        && a.1.iter().zip(&b.1).all(|(p, q)| near(p.0, q.0) && near(p.1, q.1))
+}
+
+fn theme_ease(t: f32) -> f32 {
+    crate::theme::Easing::Out.apply(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Dir;
+    use crate::layout::tests::lay;
+    use crate::widgets::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Msg {
+        Press(u8),
+        Value(f32),
+        Back,
+        Tab(usize),
+    }
+
+    fn input(actions: &[Action]) -> Input {
+        Input { actions: actions.to_vec(), ..Input::default() }
+    }
+
+    fn list() -> Element<Msg> {
+        column(
+            (0..20)
+                .map(|i| list_row(format!("row {i}")).on_press(Msg::Press(i)).height(crate::element::Size::Fixed(60.0)))
+                .collect::<Vec<_>>(),
+        )
+        .scroll()
+        .fill()
+        .on_back(Msg::Back)
+    }
+
+    #[test]
+    fn focus_starts_on_the_first_element_and_moves_with_the_pad() {
+        let el = list();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        let msgs = rt.process(&l, &input(&[Action::Move(Dir::Down), Action::Activate, Action::Back]), &theme, 0.0);
+        assert_eq!(msgs, [Msg::Press(1), Msg::Back]);
+        assert_eq!(rt.take_sounds(), [Sfx::Move, Sfx::Confirm, Sfx::Back]);
+    }
+
+    #[test]
+    fn moving_the_focus_scrolls_it_into_view() {
+        let el = list();
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        for _ in 0..8 {
+            let l = lay(&el, 400.0, 300.0);
+            rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        }
+        let l = lay(&el, 400.0, 300.0);
+        let s = rt.scroll[&l.nodes[0].id];
+        // Row 8 spans 480–540; with a neighbor's room it must end above 300 - 36.
+        assert!(s.target >= 540.0 - 300.0 + 36.0 - 0.5, "{s:?}");
+        assert!(s.target <= s.max);
+        for _ in 0..200 {
+            rt.step(&l, &theme, 1.0, 0.016);
+        }
+        assert_eq!(rt.scroll[&l.nodes[0].id].offset, rt.scroll[&l.nodes[0].id].target);
+    }
+
+    #[test]
+    fn a_click_presses_and_focuses_what_is_under_it_and_hides_the_focus() {
+        let el = list();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        let click = Input {
+            pointer: vec![Pointer::Down { id: 0, x: 50.0, y: 130.0 }, Pointer::Up { id: 0, x: 50.0, y: 130.0 }],
+            ..Input::default()
+        };
+        assert_eq!(rt.process(&l, &click, &theme, 0.0), [Msg::Press(2)]);
+        assert_eq!(rt.mode(), InputMode::Pointer);
+        assert_eq!(rt.focus, Some(l.nodes[3].id));
+        // A release elsewhere does not press.
+        let drag_off = Input {
+            pointer: vec![Pointer::Down { id: 0, x: 50.0, y: 130.0 }, Pointer::Up { id: 0, x: 50.0, y: 250.0 }],
+            ..Input::default()
+        };
+        assert!(rt.process(&l, &drag_off, &theme, 0.0).is_empty());
+        // The first pad press after the mouse only shows the focus.
+        assert!(rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0).is_empty());
+        assert_eq!(rt.focus, Some(l.nodes[3].id));
+        assert_eq!(rt.mode(), InputMode::Pad);
+    }
+
+    #[test]
+    fn left_and_right_adjust_a_focused_slider_and_a_drag_sets_it() {
+        let el: Element<Msg> =
+            column([slider(0.5).on_change(Msg::Value, 0.1).width(crate::element::Size::Fixed(228.0))]).fill();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        let msgs = rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0);
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(msgs[0], Msg::Value(v) if (v - 0.6).abs() < 1e-6));
+        let r = l.nodes[1].rect;
+        let press =
+            Input { pointer: vec![Pointer::Down { id: 0, x: r.x + 14.0 + 50.0, y: r.cy() }], ..Input::default() };
+        let msgs = rt.process(&l, &press, &theme, 0.0);
+        assert!(matches!(msgs[..], [Msg::Value(v)] if (v - 0.25).abs() < 1e-3), "{msgs:?}");
+    }
+
+    #[test]
+    fn tabs_switch_with_l_and_r_and_clicks() {
+        let el: Element<Msg> =
+            crate::shell::page("t").tabs(vec!["a".into(), "b".into(), "c".into()], 0, Msg::Tab).into();
+        let theme = Theme::default();
+        let mut el = el;
+        apply_density(&mut el, &theme);
+        let l = lay(&el, 1280.0, 720.0);
+        let mut rt = Runtime::new();
+        assert_eq!(rt.process(&l, &input(&[Action::Page(-1)]), &theme, 0.0), [Msg::Tab(2)]);
+        let tabs = l.nodes.iter().find(|n| matches!(n.el.widget, Widget::Tab { index: 1, .. })).unwrap().rect;
+        let x = tabs.cx();
+        let click = Input {
+            pointer: vec![Pointer::Down { id: 0, x, y: tabs.cy() }, Pointer::Up { id: 0, x, y: tabs.cy() }],
+            ..Input::default()
+        };
+        assert_eq!(rt.process(&l, &click, &theme, 0.0), [Msg::Tab(1)]);
+    }
+
+    #[test]
+    fn tabs_leave_the_focus_to_the_page_body() {
+        let body = column([button("first").on_press(Msg::Press(0))]);
+        let el: Element<Msg> =
+            crate::shell::page("t").tabs(vec!["a".into(), "b".into()], 0, Msg::Tab).body(body).into();
+        let l = lay(&el, 1280.0, 720.0);
+        let mut rt = Runtime::new();
+        let i = rt.validate_focus(&l, 0.0).unwrap();
+        assert!(matches!(l.nodes[i].el.widget, Widget::Button { .. }));
+    }
+
+    #[test]
+    fn a_new_page_starts_at_its_first_element_and_an_old_one_remembers() {
+        let theme = Theme::default();
+        let view = |tab: usize| -> Element<Msg> {
+            let body = column((0..4).map(|i| button(format!("{tab} {i}")).on_press(Msg::Press(i))));
+            crate::shell::page("p").key(tab).body(body).into()
+        };
+        let mut rt = Runtime::new();
+        let (a, b) = (view(0), view(1));
+        let l = lay(&a, 1280.0, 720.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down), Action::Move(Dir::Down)]), &theme, 0.0);
+        let third = rt.focus;
+        let l = lay(&b, 1280.0, 720.0);
+        let first = rt.validate_focus(&l, 0.0).unwrap();
+        assert_eq!(l.nodes[first].el.on.press.as_ref().map(|p| p.0.clone()), Some(Msg::Press(0)));
+        let l = lay(&a, 1280.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert_eq!(rt.focus, third);
+    }
+
+    #[test]
+    fn a_closed_dialog_gives_the_focus_back_to_its_opener() {
+        let theme = Theme::default();
+        let view = |open: bool| -> Element<Msg> {
+            let body = column((0..8).map(|i| button(format!("{i}")).on_press(Msg::Press(i))));
+            let d = open.then(|| crate::shell::dialog("d", "").action("ok", Msg::Press(9)).on_back(Msg::Back).into());
+            crate::shell::page("p").tabs(vec!["x".into(), "y".into()], 0, Msg::Tab).body(body).overlay(d).into()
+        };
+        let mut rt = Runtime::new();
+        let closed = view(false);
+        let l = lay(&closed, 1280.0, 720.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        let b = rt.focus;
+        let open = view(true);
+        let l = lay(&open, 1280.0, 720.0);
+        assert_eq!(rt.process(&l, &input(&[Action::Activate]), &theme, 0.0), [Msg::Press(9)]);
+        assert!(
+            rt.hints(&l, &Strings::EN).iter().all(|h| h.glyph != Glyph::Page),
+            "the page's L/R is not the dialog's"
+        );
+        assert!(rt.process(&l, &input(&[Action::Page(1)]), &theme, 0.0).is_empty());
+        assert_eq!(rt.process(&l, &input(&[Action::Back]), &theme, 0.0), [Msg::Back]);
+        let l = lay(&closed, 1280.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert_eq!(rt.focus, b);
+    }
+
+    fn click(x: f32, y: f32) -> Input {
+        Input { pointer: vec![Pointer::Down { id: 0, x, y }, Pointer::Up { id: 0, x, y }], ..Input::default() }
+    }
+
+    #[test]
+    fn nested_scrollers_together_bring_the_focus_into_view() {
+        use crate::element::Size;
+        let inner = column((0..12).map(|i| button(format!("{i}")).on_press(Msg::Press(i)).height(Size::Fixed(60.0))))
+            .scroll()
+            .fill_width()
+            .height(Size::Fixed(300.0));
+        let el: Element<Msg> = column([spacer().height(Size::Fixed(400.0)), inner]).scroll().fill();
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        for _ in 0..11 {
+            let l = lay(&el, 400.0, 300.0);
+            rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+            for _ in 0..400 {
+                rt.step(&l, &theme, 1.0, 0.016);
+            }
+        }
+        let offset = |id| rt.offset(id);
+        let mut cx =
+            crate::layout::LayoutCx { theme: &theme, measure: &mut crate::layout::tests::Mono, offset: &offset };
+        let l = crate::layout::layout(&el, Rect::new(0.0, 0.0, 400.0, 300.0), &mut cx);
+        let f = l.index_of(rt.focus.unwrap()).unwrap();
+        let r = l.nodes[f].rect;
+        assert!(r.y >= 0.0 && r.bottom() <= 300.0, "the focused row is on screen: {r:?}");
+    }
+
+    #[test]
+    fn clicking_a_choice_steps_it() {
+        let el: Element<Msg> =
+            column([list_row("Language").choice("English").on_adjust(|d| Msg::Press(d as u8))]).fill();
+        let l = lay(&el, 400.0, 300.0);
+        let r = l.nodes[1].rect;
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        assert_eq!(rt.process(&l, &click(r.right() - 10.0, r.cy()), &theme, 0.0), [Msg::Press(1)]);
+        assert_eq!(rt.process(&l, &click(r.x + 10.0, r.cy()), &theme, 0.0), [Msg::Press(255)]);
+    }
+
+    #[test]
+    fn a_click_outside_a_dialog_goes_back_and_inside_does_not() {
+        let el: Element<Msg> = crate::shell::page("p")
+            .overlay(Some(crate::shell::dialog("d", "body").action("ok", Msg::Press(9)).on_back(Msg::Back).into()))
+            .into();
+        let l = lay(&el, 1280.0, 720.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        assert_eq!(rt.process(&l, &click(20.0, 20.0), &theme, 0.0), [Msg::Back]);
+        let sheet = l.nodes.iter().find(|n| matches!(n.el.widget, Widget::Surface { .. })).unwrap().rect;
+        assert!(rt.process(&l, &click(sheet.x + 30.0, sheet.y + 30.0), &theme, 0.0).is_empty());
+        assert!(l.focusable().iter().all(|&i| !matches!(l.nodes[i].el.widget, Widget::Scrim)));
+    }
+
+    #[test]
+    fn a_retained_focus_moved_by_an_insertion_is_scrolled_back_into_view() {
+        use crate::element::Size;
+        let view = |extra: usize| -> Element<Msg> {
+            column(
+                (0..extra)
+                    .map(|i| button(format!("new {i}")).key(("new", i)))
+                    .chain([button("kept").on_press(Msg::Press(1)).key("kept").height(Size::Fixed(60.0))])
+                    .map(|b| b.height(Size::Fixed(60.0))),
+            )
+            .scroll()
+            .fill()
+        };
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let before = view(0);
+        let l = lay(&before, 400.0, 300.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        let after = view(10);
+        let l = lay(&after, 400.0, 300.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        let s = rt.scroll[&l.nodes[0].id];
+        assert!(s.target >= 660.0 - 300.0, "scrolled to the kept button: {s:?}");
+    }
+
+    #[test]
+    fn a_retained_focus_is_revealed_when_its_scroller_shrinks() {
+        let el: Element<Msg> = column(
+            (0..5).map(|i| button(format!("{i}")).on_press(Msg::Press(i)).height(crate::element::Size::Fixed(60.0))),
+        )
+        .scroll()
+        .fill();
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let l = lay(&el, 400.0, 300.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down); 4]), &theme, 0.0);
+        let id = l.nodes[0].id;
+        // The last row (y 240–300) fits the 300-unit viewport.
+        assert_eq!(rt.scroll[&id].target, 0.0);
+        let l = lay(&el, 400.0, 200.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        assert!(rt.scroll[&id].target >= 100.0, "{:?}", rt.scroll[&id]);
+    }
+
+    #[test]
+    fn closing_a_dialog_returns_the_focus_to_its_opener_not_a_sibling_scope() {
+        let theme = Theme::default();
+        let view = |open: bool| -> Element<Msg> {
+            let left =
+                column([button("l0").on_press(Msg::Press(0)), button("l1").on_press(Msg::Press(1))]).focus_scope();
+            let right = column([button("r0").on_press(Msg::Press(2))]).focus_scope();
+            let d = open.then(|| crate::shell::dialog("d", "").action("ok", Msg::Press(9)).into());
+            crate::shell::page("p").body(row([left, right]).gap(40.0)).overlay(d).into()
+        };
+        let mut rt = Runtime::new();
+        let closed = view(false);
+        let l = lay(&closed, 1280.0, 720.0);
+        // Visit the right scope, come back left and down to l1.
+        rt.process(
+            &l,
+            &input(&[Action::Move(Dir::Right), Action::Move(Dir::Left), Action::Move(Dir::Down)]),
+            &theme,
+            0.0,
+        );
+        let opener = rt.focus;
+        let open = view(true);
+        let l = lay(&open, 1280.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        let l = lay(&closed, 1280.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert_eq!(rt.focus, opener);
+    }
+
+    #[test]
+    fn a_long_dialog_keeps_its_actions_on_screen() {
+        let body = "A very long paragraph. ".repeat(200);
+        let el: Element<Msg> = crate::shell::page("p")
+            .overlay(Some(crate::shell::dialog("d", body).action("ok", Msg::Press(9)).into()))
+            .into();
+        let l = lay(&el, 1280.0, 720.0);
+        let ok =
+            l.nodes.iter().find(|n| matches!(&n.el.widget, Widget::Button { label, .. } if label == "ok")).unwrap();
+        assert!(ok.rect.y >= 0.0 && ok.rect.bottom() <= 720.0, "{:?}", ok.rect);
+        assert!(l.scrolls.values().any(|s| s.max_offset() > 0.0), "the body scrolls");
+    }
+
+    #[test]
+    fn the_pad_scrolls_a_long_dialogs_text() {
+        let body = "A very long paragraph. ".repeat(200);
+        let el: Element<Msg> = crate::shell::page("p")
+            .overlay(Some(crate::shell::dialog("d", body).action("ok", Msg::Press(9)).into()))
+            .into();
+        let l = lay(&el, 1280.0, 720.0);
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        assert!(rt.scroll.values().any(|s| s.target > 0.0), "the text scrolled");
+        assert_eq!(rt.process(&l, &input(&[Action::Activate]), &theme, 0.0), [Msg::Press(9)], "focus kept on ok");
+    }
+
+    #[test]
+    fn hints_follow_the_focus_and_its_scopes() {
+        let el: Element<Msg> =
+            column([list_row("x").on_press_hint(Msg::Press(0), "Open").on_secondary(Msg::Press(1), "Star")])
+                .on_back(Msg::Back)
+                .on_tertiary(Msg::Press(2), "Search")
+                .fill();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        rt.validate_focus(&l, 0.0);
+        let hints: Vec<(Glyph, String)> = rt.hints(&l, &Strings::EN).into_iter().map(|h| (h.glyph, h.label)).collect();
+        assert_eq!(
+            hints,
+            [
+                (Glyph::Tertiary, "Search".into()),
+                (Glyph::Secondary, "Star".into()),
+                (Glyph::Back, "Back".into()),
+                (Glyph::Activate, "Open".into())
+            ]
+        );
+    }
+}

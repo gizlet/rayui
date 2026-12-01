@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rayui · Gizlet-style UI for Rust and raylib</title>
+  <meta name="description" content="Declarative, gamepad-first user interfaces for Rust and raylib. One layout for a 640×480 handheld, a desktop window and the browser.">
+  <meta name="theme-color" content="#121418">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%2334b6ff'/%3E%3Cg fill='%2306121c'%3E%3Ccircle cx='20' cy='12.4' r='3.8'/%3E%3Ccircle cx='27.6' cy='20' r='3.8' opacity='.75'/%3E%3Ccircle cx='20' cy='27.6' r='3.8' opacity='.55'/%3E%3Ccircle cx='12.4' cy='20' r='3.8' opacity='.85'/%3E%3C/g%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #121418; --bg-top: #1d2027; --surface: #262a32; --surface-2: #323743; --line: #3a3f4b;
+      --text: #f3f5f8; --dim: #a4abb8; --faint: #6c7380; --accent: #34b6ff; --accent-hi: #9ee3ff; --on-accent: #06121c;
+      --radius: 20px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--text); background: var(--bg);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh;
+      background: radial-gradient(1200px 700px at 70% -10%, rgba(52,182,255,.16), transparent 60%),
+                  linear-gradient(var(--bg-top), var(--bg) 640px); }
+    a { color: inherit; }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 0 32px; }
+
+    header { display: flex; align-items: center; gap: 14px; height: 84px; }
+    .mark { width: 38px; height: 38px; border-radius: 12px; background: var(--accent); position: relative; flex: none;
+      box-shadow: 0 6px 22px rgba(52,182,255,.35); }
+    .mark i { position: absolute; width: 7.2px; height: 7.2px; border-radius: 50%; background: var(--on-accent); }
+    .mark i:nth-child(1) { left: 15.4px; top: 8.2px; } .mark i:nth-child(2) { left: 22.6px; top: 15.4px; opacity: .75; }
+    .mark i:nth-child(3) { left: 15.4px; top: 22.6px; opacity: .55; } .mark i:nth-child(4) { left: 8.2px; top: 15.4px; opacity: .85; }
+    .brand { font-weight: 700; font-size: 22px; letter-spacing: -.01em; }
+    .ver { font-size: 12px; font-weight: 600; color: var(--dim); border: 1px solid var(--line); border-radius: 99px; padding: 3px 9px; }
+    nav { margin-left: auto; display: flex; gap: 6px; }
+    nav a { text-decoration: none; color: var(--dim); font-size: 15px; font-weight: 500; padding: 8px 14px; border-radius: 99px; }
+    nav a:hover { color: var(--text); background: rgba(255,255,255,.06); }
+
+    .hero { display: grid; grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); gap: 56px; align-items: center; padding: 28px 0 56px; }
+    h1 { font-size: clamp(34px, 4.2vw, 50px); line-height: 1.06; letter-spacing: -.03em; margin: 0 0 18px; }
+    h1 em { font-style: normal; color: var(--accent); }
+    .lede { font-size: 17px; line-height: 1.6; color: var(--dim); margin: 0 0 26px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 28px; }
+    .chip { font-size: 13px; font-weight: 600; padding: 7px 12px; border-radius: 99px; background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+    .chip b { color: var(--accent); font-weight: 600; }
+    .cta { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; height: 46px; padding: 0 22px; border-radius: 99px; font-weight: 700; font-size: 15px; text-decoration: none; }
+    .btn.primary { background: var(--accent); color: var(--on-accent); box-shadow: 0 8px 24px rgba(52,182,255,.3); }
+    .btn.tonal { background: var(--surface-2); color: var(--text); }
+    .btn:hover { filter: brightness(1.08); }
+
+    /* The handheld */
+    .stage { display: flex; flex-direction: column; align-items: center; gap: 18px; min-width: 0; width: 100%; container-type: inline-size; isolation: isolate; }
+    .seg { display: inline-flex; padding: 4px; border-radius: 99px; background: rgba(50,55,67,.7); }
+    .seg button { all: unset; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--dim); padding: 8px 16px; border-radius: 99px; transition: background .2s, color .2s; }
+    .seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+    .device { --screen-w: 560px; --ratio: 4 / 3; position: relative; display: flex; align-items: center; gap: 26px;
+      padding: 26px 30px; border-radius: 44px; background: linear-gradient(160deg, #3a3f4b, #22252c 55%, #1a1c21);
+      box-shadow: 0 40px 80px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.08), inset 0 -2px 0 rgba(0,0,0,.4);
+      max-width: 100%; transition: padding .3s; }
+    .device[data-mode="wide"] { --screen-w: 680px; --ratio: 16 / 9; }
+    .device[data-mode="portrait"] { --screen-w: 330px; --ratio: 3 / 4; }
+    .bezel { padding: 12px; border-radius: 18px; background: #0b0c0f; box-shadow: inset 0 0 0 1px rgba(255,255,255,.05); flex: none; }
+    .screen { position: relative; width: min(var(--screen-w), calc(100cqw - var(--chrome, 360px))); aspect-ratio: var(--ratio); border-radius: 8px; overflow: hidden; background: var(--bg); transition: width .3s; }
+    canvas { display: block; width: 100%; height: 100%; outline: none; }
+    .loading { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; color: var(--dim); font-size: 14px; background: var(--bg); transition: opacity .3s; }
+    .loading .spin { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--surface-2); border-top-color: var(--accent); animation: spin .9s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .side { display: flex; flex-direction: column; align-items: center; gap: 22px; flex: none; }
+    .dpad { position: relative; width: 104px; height: 104px; }
+    .dpad button, .face button, .shoulder button, .meta button { all: unset; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .dpad button { position: absolute; width: 36px; height: 36px; background: #4a505d; color: #c7ccd6; font: 700 12px/36px inherit; text-align: center; box-shadow: inset 0 -3px 0 rgba(0,0,0,.5), 0 1px 0 rgba(255,255,255,.06); }
+    .dpad .u { left: 34px; top: 0; border-radius: 8px 8px 0 0; } .dpad .d { left: 34px; bottom: 0; border-radius: 0 0 8px 8px; }
+    .dpad .l { left: 0; top: 34px; border-radius: 8px 0 0 8px; } .dpad .r { right: 0; top: 34px; border-radius: 0 8px 8px 0; }
+    .dpad .c { left: 34px; top: 34px; background: #4a505d; position: absolute; width: 36px; height: 36px; }
+    .face { position: relative; width: 112px; height: 112px; }
+    .face button { position: absolute; width: 40px; height: 40px; border-radius: 50%; background: #4a505d; color: #e6e9ef;
+      font: 700 15px/40px inherit; text-align: center; box-shadow: inset 0 -3px 0 rgba(0,0,0,.5), 0 1px 0 rgba(255,255,255,.06); }
+    .face .x { left: 36px; top: 0; } .face .b { left: 36px; bottom: 0; } .face .y { left: 0; top: 36px; } .face .a { right: 0; top: 36px; background: var(--accent); color: var(--on-accent); }
+    .meta { display: flex; gap: 10px; }
+    .meta button { width: 34px; height: 12px; border-radius: 6px; background: #4a505d; box-shadow: inset 0 -2px 0 rgba(0,0,0,.5); }
+    .shoulder { position: absolute; top: -16px; left: 44px; right: 44px; display: flex; justify-content: space-between; z-index: -1; }
+    .shoulder button { width: 96px; height: 28px; border-radius: 14px 14px 0 0; background: #4a505d; color: #c7ccd6; font: 700 11px/16px inherit; text-align: center; }
+    button.down { filter: brightness(1.8); transform: translateY(1px); }
+    .device[data-mode="wide"] .side, .device[data-mode="portrait"] .side { display: none; }
+    .device[data-mode="wide"], .device[data-mode="portrait"] { --chrome: 84px; }
+    .keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 18px; font-size: 13px; color: var(--dim); }
+    kbd { font: 600 12px/1 inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; padding: 4px 7px; margin-right: 4px; }
+
+    .features { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; padding: 8px 0 56px; }
+    .card { background: rgba(38,42,50,.75); border: 1px solid rgba(58,63,75,.7); border-radius: var(--radius); padding: 22px; }
+    .card h3 { margin: 0 0 8px; font-size: 16px; } .card p { margin: 0; color: var(--dim); font-size: 14px; line-height: 1.55; }
+    .card .ic { width: 34px; height: 34px; border-radius: 10px; background: rgba(52,182,255,.14); color: var(--accent); display: grid; place-items: center; font-weight: 800; margin-bottom: 14px; }
+    pre { margin: 0; background: #0e0f13; border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; overflow: auto; font: 13.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; color: #d6dbe3; }
+    pre .k { color: #ff9a3d; } pre .s { color: #3ddc97; } pre .c { color: var(--faint); } pre .f { color: var(--accent-hi); }
+    .code { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 18px; padding-bottom: 64px; align-items: start; }
+    .code h2 { font-size: 26px; letter-spacing: -.02em; margin: 0 0 10px; } .code p { color: var(--dim); line-height: 1.6; margin: 0 0 18px; }
+    footer { border-top: 1px solid rgba(58,63,75,.6); color: var(--faint); font-size: 13px; padding: 22px 0 40px; display: flex; gap: 18px; flex-wrap: wrap; }
+    footer a { color: var(--dim); }
+
+    @media (max-width: 1080px) {
+      .hero { grid-template-columns: minmax(0, 1fr); gap: 36px; }
+      .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .code { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 720px) {
+      .wrap { padding: 0 18px; } nav a:not(.gh) { display: none; }
+      .side { display: none; } .device { padding: 16px; border-radius: 30px; }
+      .device { --chrome: 56px; }
+      .features { grid-template-columns: minmax(0, 1fr); }
+      .seg button { padding: 8px 11px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <span class="brand">rayui</span><span class="ver">v0.1</span>
+      <nav>
+        <a href="https://github.com/gizlet/rayui#readme">Docs</a>
+        <a href="https://gizlet.io/github.com/gizlet/rayui-gallery">Gizlet Store</a>
+        <a class="gh" href="https://github.com/gizlet/rayui">GitHub</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <div>
+        <h1>Interfaces for handhelds, <em>written in Rust.</em></h1>
+        <p class="lede">rayui is the Gizlet launcher's look as a library for Rust and raylib. Describe screens declaratively; rayui lays them out, moves the focus with the D-pad and draws them, on a 640×480 handheld, a desktop window or right here in your browser.</p>
+        <div class="chips">
+          <span class="chip"><b>●</b> Gamepad first</span>
+          <span class="chip"><b>●</b> Mouse &amp; touch ready</span>
+          <span class="chip"><b>●</b> One layout, every screen</span>
+          <span class="chip"><b>●</b> 中文 / 日本語</span>
+        </div>
+        <div class="cta">
+          <a class="btn primary" href="https://github.com/gizlet/rayui#using-it">Get started</a>
+          <a class="btn tonal" href="https://github.com/gizlet/rayui/tree/main/examples/gallery">Gallery source</a>
+        </div>
+      </div>
+
+      <div class="stage" id="demo">
+        <div class="seg" role="group" aria-label="Screen">
+          <button data-mode="handheld" aria-pressed="true">Handheld 4:3</button>
+          <button data-mode="wide" aria-pressed="false">Widescreen 16:9</button>
+          <button data-mode="portrait" aria-pressed="false">Portrait</button>
+        </div>
+        <div class="device" data-mode="handheld">
+          <div class="shoulder"><button data-btn="8">L</button><button data-btn="9">R</button></div>
+          <div class="side">
+            <div class="dpad" aria-label="D-pad">
+              <button class="u" data-btn="0" aria-label="Up">▲</button><button class="l" data-btn="2" aria-label="Left">◀</button>
+              <span class="c"></span>
+              <button class="r" data-btn="3" aria-label="Right">▶</button><button class="d" data-btn="1" aria-label="Down">▼</button>
+            </div>
+            <div class="meta"><button data-btn="12" aria-label="Select"></button></div>
+          </div>
+          <div class="bezel">
+            <div class="screen">
+              <canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+              <div class="loading" id="loading"><div class="spin"></div><span id="status">Loading the gallery…</span></div>
+            </div>
+          </div>
+          <div class="side">
+            <div class="face">
+              <button class="x" data-btn="6">X</button><button class="y" data-btn="7">Y</button>
+              <button class="a" data-btn="4">A</button><button class="b" data-btn="5">B</button>
+            </div>
+            <div class="meta"><button data-btn="13" aria-label="Start"></button></div>
+          </div>
+        </div>
+        <div class="keys">
+          <span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> move</span>
+          <span><kbd>Enter</kbd> select</span>
+          <span><kbd>Esc</kbd> back</span>
+          <span><kbd>Q</kbd><kbd>E</kbd> tabs</span>
+          <span>or click, or plug in a gamepad</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="features">
+      <div class="card"><div class="ic">◎</div><h3>Focus that finds its way</h3><p>Directions move the focus to the nearest element on screen, so grids, lists, sidebars and keyboards need no focus order.</p></div>
+      <div class="card"><div class="ic">▭</div><h3>Logical units</h3><p>The short side is always 720 units. A 640×480 handheld, a 4K monitor and a portrait panel all get the same layout at their own scale.</p></div>
+      <div class="card"><div class="ic">◐</div><h3>Design tokens</h3><p>Material-style color roles, type scale, shape, elevation, motion and density: switch the theme, brand color or touch density at run time.</p></div>
+      <div class="card"><div class="ic">❚❚</div><h3>Quiet when still</h3><p>Once input stops and animations settle, nothing is redrawn — it matters on software-rendered handhelds.</p></div>
+    </section>
+
+    <section class="code">
+      <div>
+        <h2>A whole app in one screen of code</h2>
+        <p>Your state, a <code>view</code> that turns it into elements, and an <code>update</code> for the messages they send. The hint bar, focus ring, sounds and A/B swap come for free.</p>
+        <pre><span class="c"># Cargo.toml</span>
+[dependencies]
+rayui = { git = <span class="s">"https://github.com/gizlet/rayui"</span>, tag = <span class="s">"v0.1.0"</span> }</pre>
+      </div>
+<pre><span class="k">impl</span> App <span class="k">for</span> Counter {
+    <span class="k">type</span> Msg = Msg;
+
+    <span class="k">fn</span> <span class="f">view</span>(&amp;self) -&gt; Element&lt;Msg&gt; {
+        <span class="f">page</span>(<span class="s">"Counter"</span>)
+            .body(<span class="f">column</span>([
+                <span class="f">text</span>(self.n.to_string()).style(Type::Display),
+                <span class="f">row</span>([
+                    <span class="f">button</span>(<span class="s">"-1"</span>).on_press(Msg::Add(-1)),
+                    <span class="f">button</span>(<span class="s">"+1"</span>).on_press(Msg::Add(1)),
+                ]).gap(16.0),
+            ]).gap(24.0).center().fill())
+            .into()
+    }
+
+    <span class="k">fn</span> <span class="f">update</span>(&amp;<span class="k">mut</span> self, msg: Msg, _: &amp;<span class="k">mut</span> Cx) {
+        <span class="k">match</span> msg { Msg::Add(d) =&gt; self.n += d }
+    }
+}</pre>
+    </section>
+
+    <footer>
+      <span>rayui is MIT licensed · Inter, Space Grotesk (OFL) and Droid Sans Fallback (Apache 2.0)</span>
+      <a href="https://github.com/gizlet">gizlet</a>
+      <a href="https://gizlet.io">gizlet.io</a>
+    </footer>
+  </div>
+
+  <script>
+    var canvas = document.getElementById('canvas');
+    var pageTitle = document.title;
+    var Module = {
+      canvas: canvas,
+      setStatus: function (t) { if (t) document.getElementById('status').textContent = t.replace(/\(.*\)/, '').trim() || 'Loading the gallery…'; },
+      onRuntimeInitialized: function () {
+        // raylib names the page after the window; keep the page's own title.
+        setTimeout(function () { document.title = pageTitle; }, 0);
+        var l = document.getElementById('loading');
+        l.style.opacity = 0; setTimeout(function () { l.remove(); }, 300);
+        canvas.focus({ preventScroll: true });
+      },
+      print: function (t) { console.log(t); },
+      printErr: function (t) { console.warn(t); },
+    };
+
+    // Screen shapes: the gallery fits itself to the canvas.
+    var device = document.querySelector('.device');
+    document.querySelectorAll('.seg button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        device.dataset.mode = b.dataset.mode;
+        document.querySelectorAll('.seg button').forEach(function (o) { o.setAttribute('aria-pressed', o === b); });
+        canvas.focus({ preventScroll: true });
+      });
+    });
+
+    // The handheld's buttons are a controller: they reach the app as buttons,
+    // so A still presses keys on the on-screen keyboard instead of submitting.
+    document.querySelectorAll('[data-btn]').forEach(function (b) {
+      var index = +b.dataset.btn;
+      var press = function (down) { if (Module._rayui_virtual_button) Module._rayui_virtual_button(index, down ? 1 : 0); };
+      var up = function () { if (b.classList.contains('down')) { b.classList.remove('down'); press(false); } };
+      b.addEventListener('pointerdown', function (e) { e.preventDefault(); b.classList.add('down'); press(true); });
+      b.addEventListener('pointerup', up); b.addEventListener('pointerleave', up); b.addEventListener('pointercancel', up);
+    });
+
+    // While the demo has the keyboard, the arrows and space drive it instead of scrolling the page.
+    var active = true;
+    document.addEventListener('pointerdown', function (e) { active = !!e.target.closest('#demo'); });
+    window.addEventListener('keydown', function (e) {
+      if (active && [32, 37, 38, 39, 40, 8, 9].indexOf(e.keyCode) >= 0) e.preventDefault();
+    }, { capture: true });
+  </script>
+  <script src="gallery.js" async></script>
+</body>
+</html>
