@@ -56,11 +56,23 @@ pub struct LayoutCx<'t, 'm> {
 
 pub const ROOT_ID: Id = 0x5241_5955_4900_0001;
 
+/// Sizes by element address and width.
+type Measured = HashMap<(usize, u32), (f32, f32)>;
+
+thread_local! {
+    /// Sizes measured during the current `layout` call, so nested containers
+    /// measure each element once per width.
+    static MEASURED: std::cell::RefCell<Option<Measured>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Lays `root` out over `screen`.
 pub fn layout<'a, M>(root: &'a Element<M>, screen: Rect, cx: &mut LayoutCx) -> Layout<'a, M> {
     let mut out = Layout { nodes: Vec::new(), scrolls: HashMap::new() };
     let id = root.key.map_or(ROOT_ID, |k| child_id(ROOT_ID, Some(k), 0));
+    // The tree is borrowed for the whole call, so element addresses are stable keys.
+    let outer = MEASURED.with(|m| m.replace(Some(HashMap::new())));
     arrange(root, screen, id, None, screen, 0, None, cx, &mut out);
+    MEASURED.with(|m| m.replace(outer));
     out
 }
 
@@ -70,6 +82,20 @@ fn clamp_w<M>(el: &Element<M>, w: f32) -> f32 {
 
 /// The size `el` wants when it may be at most `max_w` wide.
 pub fn measure<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
+    let key = (el as *const Element<M> as usize, max_w.to_bits());
+    if let Some(size) = MEASURED.with(|m| m.borrow().as_ref().and_then(|c| c.get(&key).copied())) {
+        return size;
+    }
+    let size = measure_uncached(el, max_w, cx);
+    MEASURED.with(|m| {
+        if let Some(c) = m.borrow_mut().as_mut() {
+            c.insert(key, size);
+        }
+    });
+    size
+}
+
+fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
     let max_w = clamp_w(el, max_w).max(0.0);
     let outer_w = match el.width {
         Size::Fixed(w) => w,
@@ -174,7 +200,7 @@ fn row_widths<M>(el: &Element<M>, avail: f32, cx: &mut LayoutCx) -> (Vec<f32>, f
         }
     }
     let over = mains.iter().sum::<f32>() + gaps - avail;
-    if !el.scroll && weight == 0.0 && over > 0.0 {
+    if !el.scroll && over > 0.0 {
         let flexible = |c: &Element<M>| !matches!(c.width, Size::Fixed(_));
         let shrinkable: f32 = el.children.iter().zip(&mains).filter(|(c, _)| flexible(c)).map(|(_, m)| *m).sum();
         if shrinkable > 0.0 {
@@ -566,6 +592,36 @@ pub(crate) mod tests {
         assert!(a.h > Theme::default().typography.body.size * 1.35 * 1.5, "{a:?}");
         assert_eq!(r.h, a.h, "the row holds its tallest child");
         assert!(below.y >= a.bottom(), "the next sibling starts below it");
+    }
+
+    #[test]
+    fn a_fill_sibling_does_not_stop_an_overflowing_row_from_shrinking() {
+        let el: Element<()> =
+            row([text("aaaaaaaaaa"), spacer().fill_width(), spacer().width(Size::Fixed(40.0))]).fill();
+        let l = lay(&el, 100.0, 100.0);
+        assert!((rect_of(&l, 3).right() - 100.0).abs() < 1e-3, "the fixed child stays on screen");
+        assert!((rect_of(&l, 1).w - 60.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn deeply_nested_fit_rows_measure_each_element_once_per_width() {
+        struct Count(usize);
+        impl Measure for Count {
+            fn text_width(&mut self, text: &str, size: f32, _: Weight) -> f32 {
+                self.0 += 1;
+                text.chars().count() as f32 * size * 0.5
+            }
+        }
+        let mut el: Element<()> = text("x");
+        for _ in 0..20 {
+            el = row([el]);
+        }
+        let theme = Theme::default();
+        let mut count = Count(0);
+        let no_scroll = |_| 0.0;
+        let mut cx = LayoutCx { theme: &theme, measure: &mut count, offset: &no_scroll };
+        layout(&el, Rect::new(0.0, 0.0, 400.0, 100.0), &mut cx);
+        assert!(count.0 < 200, "{} measurements", count.0);
     }
 
     #[test]

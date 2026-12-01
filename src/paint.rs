@@ -67,6 +67,27 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
         if !word.is_empty() {
             tokens.push(word);
         }
+        // A word wider than the line (a URL, a file name) breaks between characters.
+        let tokens: Vec<String> = tokens
+            .into_iter()
+            .flat_map(|tok| {
+                if m.text_width(&tok, size, weight) <= max_w {
+                    return vec![tok];
+                }
+                let mut parts = vec![String::new()];
+                for c in tok.chars() {
+                    let last = parts.last_mut().unwrap();
+                    let mut next = last.clone();
+                    next.push(c);
+                    if !last.is_empty() && m.text_width(&next, size, weight) > max_w {
+                        parts.push(c.to_string());
+                    } else {
+                        *last = next;
+                    }
+                }
+                parts
+            })
+            .collect();
         let mut line = String::new();
         for tok in tokens {
             let candidate = format!("{line}{tok}");
@@ -484,6 +505,9 @@ mod tests {
         let lines = wrap(&mut Mono, "你好世界再见", 20.0, 10.0, Weight::Regular);
         assert_eq!(lines, ["你好世界", "再见"]);
         assert_eq!(fit(&mut Mono, "abcdefgh", 30.0, 10.0, Weight::Regular), "abcde…");
+        let lines = wrap(&mut Mono, "see https://gizlet.io/x", 50.0, 10.0, Weight::Regular);
+        assert!(lines.iter().all(|l| Mono.text_width(l, 10.0, Weight::Regular) <= 50.0), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), "seehttps://gizlet.io/x");
         assert_eq!(fit(&mut Mono, "abc", 30.0, 10.0, Weight::Regular), "abc");
     }
 }

@@ -273,7 +273,12 @@ impl Runtime {
         }
         if !input.text.is_empty() {
             let range = layout.active_range();
-            if let Some(f) = range.clone().rev().find_map(|i| layout.nodes[i].el.on.text.as_ref()) {
+            if let Some(f) = range
+                .clone()
+                .rev()
+                .filter(|&i| layout.reachable(i, &range))
+                .find_map(|i| layout.nodes[i].el.on.text.as_ref())
+            {
                 msgs.extend(input.text.iter().cloned().map(|t| f(t)));
             }
         }
@@ -323,8 +328,10 @@ impl Runtime {
                 self.hovered = layout.hit(x, y).map(|i| layout.nodes[i].id);
                 if let Some((pid, pointer)) = self.pressed {
                     if pointer == id {
-                        if let Some(i) = layout.index_of(pid) {
-                            self.drag(layout, i, x, theme, msgs);
+                        // A drag ends when its target is disabled or covered by a modal.
+                        match layout.index_of(pid).filter(|&i| layout.reachable(i, &layout.active_range())) {
+                            Some(i) => self.drag(layout, i, x, theme, msgs),
+                            None => self.pressed = None,
                         }
                     }
                 }
@@ -479,7 +486,8 @@ impl Runtime {
                     if n.el.layer == Layer::Toast { TOAST_SECONDS + TOAST_FADE } else { theme.motion.medium as f64 };
                 moving |= since < duration;
             }
-            moving |= live(&n.el.widget);
+            // Only visible spinners and cursors keep the screen redrawing.
+            moving |= live(&n.el.widget) && !n.rect.intersect(&n.clip).is_empty();
         }
         self.seen.retain(|id, _| alive.contains(id));
         moving || now - self.focus_at < POP_SECONDS
@@ -652,7 +660,8 @@ impl Runtime {
 
     /// Whether a text field takes the keyboard now.
     pub fn text_mode<M>(&self, layout: &Layout<M>) -> bool {
-        layout.active_range().any(|i| layout.nodes[i].el.on.text.is_some())
+        let range = layout.active_range();
+        range.clone().any(|i| layout.nodes[i].el.on.text.is_some() && layout.reachable(i, &range))
     }
 }
 
