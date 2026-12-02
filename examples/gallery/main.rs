@@ -298,6 +298,13 @@ impl Gallery {
             .collect();
         let d = theme.density;
         let content = column([
+            section("Typography · 字体"),
+            text("Gizlet 0123 · 简体中文").style(Type::Body),
+            text("Gizlet 0123 · 简体中文").style(Type::BodyStrong),
+            text("这段中文没有空格会在窄栏内自动换行，换到下一行也能读完整。Gizlet wraps Latin text too.")
+                .wrap()
+                .width(Size::Fixed(360.0)),
+            button("Save · 保存").on_press(Msg::Toast("Saved · 已保存")),
             section("Color roles"),
             grid(columns, swatches).gap(20.0).fill_width(),
             section("Type scale"),

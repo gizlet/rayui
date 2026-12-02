@@ -429,19 +429,19 @@ impl Painter {
 
     /// Left-aligned text centered vertically on `cy`.
     pub fn text_mid(&mut self, text: &str, x: f32, cy: f32, size: f32, weight: Weight, c: Color) -> f32 {
-        self.text(text, x, cy - size * weight.midline(), size, weight, c)
+        self.text(text, x, cy - size * self.fonts.midline(weight), size, weight, c)
     }
 
     /// Text centered on (cx, cy).
     pub fn text_center(&mut self, text: &str, cx: f32, cy: f32, size: f32, weight: Weight, c: Color) -> f32 {
         let w = self.measure(text, size, weight);
-        self.text(text, cx - w / 2.0, cy - size * weight.midline(), size, weight, c)
+        self.text(text, cx - w / 2.0, cy - size * self.fonts.midline(weight), size, weight, c)
     }
 
     /// Right-aligned text ending at `right`, centered vertically on `cy`.
     pub fn text_right(&mut self, text: &str, right: f32, cy: f32, size: f32, weight: Weight, c: Color) -> f32 {
         let w = self.measure(text, size, weight);
-        self.text(text, right - w, cy - size * weight.midline(), size, weight, c)
+        self.text(text, right - w, cy - size * self.fonts.midline(weight), size, weight, c)
     }
 
     /// `text` shortened with an ellipsis to fit `max_w`.

@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.1.0" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.1.1" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -66,6 +66,12 @@ fn main() {
 
 [`examples/gallery`](examples/gallery/main.rs) uses every component.
 
+### Fonts
+
+On Gizlet OS, rayui uses `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf` from the Runtime directory named by `GIZLET_FONT_DIR`. Existing components pick them up automatically. Bold also supplies the display weight. If the directory is unset or the font pair cannot be loaded, rayui keeps using Inter, Space Grotesk, and Droid Sans Fallback. The web always uses these bundled faces.
+
+Self-drawn Rust + raylib apps can reuse the same text path with [`Fonts::new`](src/platform/fonts.rs) and [`Painter::new`](src/paint.rs) after opening a raylib window. Seed `Fonts` with known labels, call `painter.fonts.ensure()` for new text before `painter.begin_frame()`, then use `painter.measure()`, `painter.text()` or `painter.text_center()` with `Weight::Regular` or `Weight::Bold`. `painter.wrap()` uses the same face for line widths. Call `painter.resize()` after window changes, and drop the painter before closing the window.
+
 ## How it works
 
 Each frame:
@@ -89,7 +95,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
 | [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units, text fitting and wrapping, vector icons |
-| [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases with Chinese and Japanese (Droid Sans Fallback has no Korean), interface sounds, the clock and battery |
+| [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases, interface sounds, the clock and battery |
 
 ## Running the gallery
 
@@ -99,12 +105,15 @@ cargo run --example gallery
 
 Keys: arrows move, Enter or Space selects, Escape or Backspace goes back, Q and E switch tabs, Tab (or I) is X, U is Y and `=` is Start. A gamepad and the mouse work too.
 
+The Tokens tab starts with regular and bold mixed-language text, a narrow wrapping sample, and a bilingual button. To compare the faces on desktop, run the gallery with `GIZLET_FONT_DIR` set to a directory containing the Runtime font pair, then run it again with that variable unset.
+
 | Variable | Effect |
 | --- | --- |
 | `RAYUI_WINDOW=640x480` | Window size (`GIZLET_WINDOW` too); 1280x720 by default |
 | `GIZLET_FULLSCREEN=1` | Borderless full screen |
 | `GIZLET_SWAP_AB=1` | Swap A and B on controllers |
 | `GIZLET_LANG=zh-CN` | The shell's language |
+| `GIZLET_FONT_DIR` | Runtime font directory, set automatically by Gizlet OS |
 | `RAYUI_SCRIPT=down,a,shot:out.png,quit` | Scripted input: actions, `wait:N` frames, `shot:PATH` and `quit` |
 
 ## Building

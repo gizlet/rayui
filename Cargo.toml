@@ -1,6 +1,6 @@
 [package]
 name = "rayui"
-version = "0.1.0"
+version = "0.1.1"
 description = "Gizlet-style declarative UI for Rust and raylib: gamepad-first, pointer-ready, one layout for every screen"
 edition = "2021"
 license = "MIT"
@@ -20,6 +20,9 @@ raylib-sys = "6.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 
 [profile.release]
 lto = "thin"
