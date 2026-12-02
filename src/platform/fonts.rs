@@ -1,10 +1,8 @@
 //! Font atlases holding exactly the characters the interface has shown.
 //!
-//! Latin text uses Inter for body text and Space Grotesk for titles (both SIL
-//! Open Font License); Chinese, Japanese and Korean come from Droid Sans
-//! Fallback (Apache 2.0), which has one weight. raylib reads one font file per
-//! atlas, so each atlas is assembled here: glyphs below U+2E80 come from the
-//! Latin face, the rest from Droid, shifted onto the Latin face's baseline.
+//! Gizlet Sans supplies Latin and CJK glyphs in one face per weight. With no
+//! Runtime fonts, each atlas combines Inter or Space Grotesk for Latin with
+//! Droid Sans Fallback for CJK, shifted onto the Latin face's baseline.
 //!
 //! raylib rasterizes only the codepoints it is given, so each atlas holds the
 //! characters seen so far; a new character drops the atlases, and they are
@@ -31,8 +29,8 @@ pub enum Weight {
 }
 
 impl Weight {
-    /// The line text of this weight is centered on, as a fraction of its size
-    /// from the top of the line. See `Painter::text_mid`.
+    /// The bundled face's cap midline as a fraction of its size. Use
+    /// [`Fonts::midline`] for the active face's midline.
     pub fn midline(self) -> f32 {
         static MIDLINES: std::sync::OnceLock<[f32; 3]> = std::sync::OnceLock::new();
         let m =
@@ -45,6 +43,58 @@ impl Weight {
             Weight::Regular => INTER_REGULAR,
             Weight::Bold => INTER_SEMIBOLD,
             Weight::Display => SPACE_GROTESK_BOLD,
+        }
+    }
+}
+
+struct RuntimeFace {
+    bytes: Vec<u8>,
+    midline: f32,
+}
+
+impl RuntimeFace {
+    #[cfg(not(target_os = "emscripten"))]
+    fn load(path: &std::path::Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let font = ttf_parser::Face::parse(&bytes, 0).ok()?;
+        if !bytes.starts_with(b"\0\x01\0\0") || font.tables().glyf.is_none() || font.glyph_index('?').is_none() {
+            return None;
+        }
+        let midline = cap_middle(&bytes);
+        Some(Self { bytes, midline })
+    }
+}
+
+struct RuntimeFonts {
+    regular: RuntimeFace,
+    bold: RuntimeFace,
+}
+
+impl RuntimeFonts {
+    fn discover() -> Option<Self> {
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let dir = std::env::var_os("GIZLET_FONT_DIR").filter(|dir| !dir.is_empty())?;
+            Self::load(std::path::Path::new(&dir))
+        }
+        #[cfg(target_os = "emscripten")]
+        {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn load(dir: &std::path::Path) -> Option<Self> {
+        Some(Self {
+            regular: RuntimeFace::load(&dir.join("GizletSans-Regular.ttf"))?,
+            bold: RuntimeFace::load(&dir.join("GizletSans-Bold.ttf"))?,
+        })
+    }
+
+    fn face(&self, weight: Weight) -> &RuntimeFace {
+        match weight {
+            Weight::Regular => &self.regular,
+            Weight::Bold | Weight::Display => &self.bold,
         }
     }
 }
@@ -121,8 +171,7 @@ fn glyphs(font: &[u8], px: i32, codepoints: &[i32]) -> Vec<GlyphInfo> {
     }
 }
 
-/// One raylib font with the Latin face's glyphs and the CJK face's.
-fn build(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> ffi::Font {
+fn bundled_glyphs(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> Vec<GlyphInfo> {
     let (latin, cjk): (Vec<i32>, Vec<i32>) = codepoints.iter().partition(|&&c| c < CJK_START);
     let mut all = glyphs(weight.latin(), px, &latin);
     let shift = ((baseline(weight.latin()) - baseline(DROID_FALLBACK)) * px as f32).round() as i32;
@@ -130,6 +179,10 @@ fn build(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> ffi::Font {
         g.offsetY += shift;
         all.push(g);
     }
+    all
+}
+
+fn build_atlas(all: Vec<GlyphInfo>, px: i32) -> ffi::Font {
     unsafe {
         let size = std::mem::size_of::<GlyphInfo>() * all.len().max(1);
         let array = ffi::MemAlloc(size as u32) as *mut GlyphInfo;
@@ -144,21 +197,29 @@ fn build(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> ffi::Font {
 }
 
 pub struct Fonts {
+    system: Option<RuntimeFonts>,
     codepoints: BTreeSet<i32>,
     faces: HashMap<(Weight, u32), ffi::Font>,
     dirty: bool,
 }
 
 impl Fonts {
+    /// Reads the Runtime font pair from `GIZLET_FONT_DIR` when available.
+    /// Otherwise it uses the bundled faces, as it always does on the web.
     pub fn new<'a>(seed: impl IntoIterator<Item = &'a str>) -> Fonts {
         let mut codepoints: BTreeSet<i32> = (32..127).collect();
         codepoints.extend("…·—–“”‘’×°%•←→".chars().map(|c| c as i32));
-        let mut fonts = Fonts { codepoints, faces: HashMap::new(), dirty: false };
+        let mut fonts = Fonts { system: RuntimeFonts::discover(), codepoints, faces: HashMap::new(), dirty: false };
         for s in seed {
             fonts.ensure(s);
         }
         fonts.dirty = false;
         fonts
+    }
+
+    /// The active face's cap midline as a fraction of its size.
+    pub fn midline(&self, weight: Weight) -> f32 {
+        self.system.as_ref().map_or_else(|| weight.midline(), |system| system.face(weight).midline)
     }
 
     /// Records the characters of `text`; true when some were new.
@@ -191,11 +252,19 @@ impl Fonts {
 
     /// The atlas for `weight` rasterized at `px` physical pixels.
     pub fn face(&mut self, weight: Weight, px: u32) -> ffi::Font {
+        let weight = if self.system.is_some() && weight == Weight::Display { Weight::Bold } else { weight };
         let px = px.clamp(6, 256);
         if let Some(f) = self.faces.get(&(weight, px)) {
             return *f;
         }
-        let font = build(weight, px as i32, &self.codepoints);
+        let all = match &self.system {
+            Some(system) => {
+                let codepoints: Vec<i32> = self.codepoints.iter().copied().collect();
+                glyphs(&system.face(weight).bytes, px as i32, &codepoints)
+            }
+            None => bundled_glyphs(weight, px as i32, &self.codepoints),
+        };
+        let font = build_atlas(all, px as i32);
         self.faces.insert((weight, px), font);
         font
     }
@@ -225,5 +294,27 @@ mod tests {
         assert!((Weight::Regular.midline() - 0.5).abs() < 1e-3);
         assert!((Weight::Bold.midline() - 0.5).abs() < 1e-3);
         assert!((Weight::Display.midline() - 0.4969).abs() < 1e-3);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "emscripten"))]
+    fn runtime_fonts_require_a_valid_pair() {
+        let dir = std::env::temp_dir().join(format!("rayui-font-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let regular = dir.join("GizletSans-Regular.ttf");
+        let bold = dir.join("GizletSans-Bold.ttf");
+        std::fs::write(&regular, INTER_REGULAR).unwrap();
+        let missing = RuntimeFonts::load(&dir);
+        std::fs::write(&bold, &INTER_SEMIBOLD[..64]).unwrap();
+        let truncated = RuntimeFonts::load(&dir);
+        std::fs::write(&bold, SPACE_GROTESK_BOLD).unwrap();
+        let valid = RuntimeFonts::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(missing.is_none());
+        assert!(truncated.is_none());
+        assert_eq!(valid.face(Weight::Regular).midline, Weight::Regular.midline());
+        assert_eq!(valid.face(Weight::Bold).midline, Weight::Display.midline());
+        assert!(std::ptr::eq(valid.face(Weight::Bold), valid.face(Weight::Display)));
     }
 }
