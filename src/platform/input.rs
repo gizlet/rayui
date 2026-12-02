@@ -6,6 +6,10 @@
 //! semantic [`Action`]s, with auto-repeat for held directions and the A/B swap
 //! applied to controller buttons (the keyboard's Enter and Escape keep their
 //! meaning), and [`Pointer`] events from the mouse, and later touch screens.
+//!
+//! Programs that map buttons themselves, such as a launcher or a button
+//! test, read the same state before it becomes actions with
+//! [`Controls::read_raw`].
 
 use crate::geom::Dir;
 use raylib_sys::{self as ffi, GamepadAxis as Axis, GamepadButton as G, KeyboardKey as K};
@@ -149,7 +153,8 @@ impl RawPad {
         }
     }
 
-    fn merge(&mut self, other: &RawPad) {
+    /// Adds `other`'s held buttons and its sticks where they are pushed further.
+    pub fn merge(&mut self, other: &RawPad) {
         for (a, b) in self.buttons.iter_mut().zip(other.buttons) {
             *a |= b;
         }
@@ -177,6 +182,31 @@ pub struct Input {
 impl Input {
     pub fn is_empty(&self) -> bool {
         self.actions.is_empty() && self.pointer.is_empty() && self.text.is_empty() && !self.busy
+    }
+}
+
+/// The controls' physical state this frame, before it becomes actions.
+#[derive(Clone, Debug, Default)]
+pub struct RawInput {
+    /// Controllers: the handheld's own devices on Gizlet OS, otherwise every
+    /// raylib gamepad, and the web page's virtual controller.
+    pub pad: RawPad,
+    /// The keyboard's equivalents of the buttons. In text mode only the arrows
+    /// count; the other keys type into `text`.
+    pub keys: RawPad,
+    /// Buttons the system already handles for every app, such as Gizlet OS's
+    /// volume keys: to show, not to act on.
+    pub system: RawPad,
+    pub text: Vec<TextInput>,
+}
+
+impl RawInput {
+    /// Everything held, to show the controls as they are.
+    pub fn merged(&self) -> RawPad {
+        let mut raw = self.pad.clone();
+        raw.merge(&self.system);
+        raw.merge(&self.keys);
+        raw
     }
 }
 
@@ -464,7 +494,27 @@ impl Controls {
     /// instead of pressing buttons, except for the arrow keys. `scale` converts
     /// window points to logical units.
     pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, scale: f32) -> Input {
-        let mut input = Input::default();
+        let raw = self.read_raw(time, text_mode);
+        let mut input = Input { text: raw.text.clone(), ..Input::default() };
+        let mut down = Vec::new();
+        held_of(&raw.pad, self.swap_ab, &mut down);
+        held_of(&raw.keys, false, &mut down);
+        self.repeater.step(&down, dt, &mut input.actions);
+        input.busy = !down.is_empty();
+
+        self.read_mouse(scale, &mut input.pointer);
+        input.busy |= self.mouse_down;
+        input.raw = raw.merged();
+        input
+    }
+
+    /// Reads this frame's buttons, sticks and typing without turning them into
+    /// actions or applying the A/B swap. While `text_mode` is on, the keyboard
+    /// types instead of pressing buttons, except for the arrow keys. Keys held
+    /// when `text_mode` changes count again only once released. `time` is in
+    /// seconds, for rescanning the handheld's devices.
+    pub fn read_raw(&mut self, time: f64, text_mode: bool) -> RawInput {
+        let mut input = RawInput::default();
         let down_now: Vec<i32> =
             KEYS.iter().map(|(k, _)| *k as i32).filter(|&k| unsafe { ffi::IsKeyDown(k) }).collect();
         self.gate.update(text_mode, &down_now);
@@ -496,19 +546,17 @@ impl Controls {
             while unsafe { ffi::GetCharPressed() } != 0 {}
         }
 
-        let mut keys = RawPad::default();
         for (k, b) in KEYS {
             if (!text_mode || !text_key(k)) && key(k) {
-                keys.set(b);
+                input.keys.set(b);
             }
         }
 
         // The handheld's own devices replace raylib's view of the same gamepad.
-        let mut pad = RawPad::default();
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         let own = {
             self.evdev.poll(time);
-            self.evdev.state(&mut pad)
+            self.evdev.state(&mut input.pad, &mut input.system)
         };
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
         let own = {
@@ -518,29 +566,16 @@ impl Controls {
         if !own {
             // Every connected controller counts, not only the first.
             for (i, name) in raylib_pads() {
-                pad.merge(&raylib_pad(i, name));
+                input.pad.merge(&raylib_pad(i, name));
             }
         }
         // The web page's on-screen handheld is a controller too.
         let virtual_buttons = virtual_buttons();
         for b in Button::ALL {
             if virtual_buttons & (1 << b as u32) != 0 {
-                pad.set(b);
+                input.pad.set(b);
             }
         }
-
-        let mut down = Vec::new();
-        held_of(&pad, self.swap_ab, &mut down);
-        held_of(&keys, false, &mut down);
-        self.repeater.step(&down, dt, &mut input.actions);
-        input.busy = !down.is_empty();
-
-        self.read_mouse(scale, &mut input.pointer);
-        input.busy |= self.mouse_down;
-
-        let mut raw = pad;
-        raw.merge(&keys);
-        input.raw = raw;
         input
     }
 
@@ -638,6 +673,20 @@ mod tests {
         held.clear();
         held_of(&pad, true, &mut held);
         assert_eq!(held, [Held::Back]);
+    }
+
+    #[test]
+    fn system_keys_are_shown_but_do_not_act() {
+        let mut raw = RawInput::default();
+        raw.pad.name = Some("pad".into());
+        raw.system.set(Button::VolumeUp);
+        raw.keys.set(Button::A);
+        let shown = raw.merged();
+        assert!(shown.down(Button::VolumeUp) && shown.down(Button::A));
+        assert_eq!(shown.name.as_deref(), Some("pad"));
+        let mut held = Vec::new();
+        held_of(&raw.pad, false, &mut held);
+        assert!(held.is_empty());
     }
 
     #[test]

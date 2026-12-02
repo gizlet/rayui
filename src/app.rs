@@ -46,6 +46,13 @@ pub trait App: 'static {
         Theme::default()
     }
 
+    /// How much larger than the default layout everything is drawn, such as
+    /// 1.2 for a larger interface; read every frame. The screen then holds
+    /// fewer logical units, so layouts that adapt to [`viewport`] show less.
+    fn zoom(&self) -> f32 {
+        1.0
+    }
+
     fn title(&self) -> String {
         "rayui".into()
     }
@@ -299,6 +306,7 @@ impl<A: App> Runner<A> {
         let now = unsafe { ffi::GetTime() };
         let dt = ((now - self.last) as f32).clamp(0.0, 0.1);
         self.last = now;
+        self.painter.zoom = self.app.zoom();
         let resized = self.painter.resize();
         self.painter.begin_frame();
         let theme = self.app.theme();

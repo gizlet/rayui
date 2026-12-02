@@ -3,6 +3,8 @@
 //! Gizlet Sans supplies Latin and CJK glyphs in one face per weight. With no
 //! Runtime fonts, each atlas combines Inter or Space Grotesk for Latin with
 //! Droid Sans Fallback for CJK, shifted onto the Latin face's baseline.
+//! Gizlet Sans also carries Phosphor's icons at the codepoints listed in the
+//! Runtime's `phosphor-icons.json`; see [`Fonts::has_phosphor`].
 //!
 //! raylib rasterizes only the codepoints it is given, so each atlas holds the
 //! characters seen so far; a new character drops the atlases, and they are
@@ -50,6 +52,8 @@ impl Weight {
 struct RuntimeFace {
     bytes: Vec<u8>,
     midline: f32,
+    /// Where the middle of a Phosphor icon sits, as a fraction of the size from the top.
+    phosphor_middle: f32,
 }
 
 impl RuntimeFace {
@@ -61,7 +65,10 @@ impl RuntimeFace {
             return None;
         }
         let midline = cap_middle(&bytes);
-        Some(Self { bytes, midline })
+        // Phosphor draws each icon in a square em whose middle Gizlet Sans
+        // places 0.437 em above the baseline.
+        let phosphor_middle = baseline(&bytes) - 0.437 * em(&bytes)?;
+        Some(Self { bytes, midline, phosphor_middle })
     }
 }
 
@@ -117,6 +124,25 @@ fn baseline(font: &[u8]) -> f32 {
         }
     }
     0.8
+}
+
+/// The em as a fraction of the pixel height raylib scales a face to:
+/// unitsPerEm / (ascender - descender).
+#[cfg(not(target_os = "emscripten"))]
+fn em(font: &[u8]) -> Option<f32> {
+    let u16_at = |o: usize| font.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| font.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let table = |tag: &[u8; 4]| {
+        (0..u16_at(4)? as usize)
+            .map(|i| 12 + i * 16)
+            .find(|&e| font.get(e..e + 4) == Some(&tag[..]))
+            .and_then(|e| u32_at(e + 8))
+            .map(|o| o as usize)
+    };
+    let units = u16_at(table(b"head")? + 18)? as f32;
+    let hhea = table(b"hhea")?;
+    let height = u16_at(hhea + 4)? as i16 as f32 - u16_at(hhea + 6)? as i16 as f32;
+    (height > 0.0).then(|| units / height)
 }
 
 /// Where the middle of capital letters sits, as a fraction of the pixel
@@ -222,6 +248,18 @@ impl Fonts {
         self.system.as_ref().map_or_else(|| weight.midline(), |system| system.face(weight).midline)
     }
 
+    /// Whether the Runtime's Gizlet Sans is in use, so text can include
+    /// Phosphor's icons. The bundled fonts have none.
+    pub fn has_phosphor(&self) -> bool {
+        self.system.is_some()
+    }
+
+    /// Where the middle of a Phosphor icon sits, as a fraction of the size from
+    /// the top of the line; `None` without Gizlet Sans.
+    pub fn phosphor_middle(&self, weight: Weight) -> Option<f32> {
+        self.system.as_ref().map(|system| system.face(weight).phosphor_middle)
+    }
+
     /// Records the characters of `text`; true when some were new.
     pub fn ensure(&mut self, text: &str) -> bool {
         let mut new = false;
@@ -315,6 +353,8 @@ mod tests {
         assert!(truncated.is_none());
         assert_eq!(valid.face(Weight::Regular).midline, Weight::Regular.midline());
         assert_eq!(valid.face(Weight::Bold).midline, Weight::Display.midline());
+        // Inter: 1984 / 2478 - 0.437 × 2048 / 2478.
+        assert!((valid.face(Weight::Regular).phosphor_middle - 0.4395).abs() < 1e-3);
         assert!(std::ptr::eq(valid.face(Weight::Bold), valid.face(Weight::Display)));
     }
 }

@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.1.1" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.2.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -72,6 +72,16 @@ On Gizlet OS, rayui uses `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf` from
 
 Self-drawn Rust + raylib apps can reuse the same text path with [`Fonts::new`](src/platform/fonts.rs) and [`Painter::new`](src/paint.rs) after opening a raylib window. Seed `Fonts` with known labels, call `painter.fonts.ensure()` for new text before `painter.begin_frame()`, then use `painter.measure()`, `painter.text()` or `painter.text_center()` with `Weight::Regular` or `Weight::Bold`. `painter.wrap()` uses the same face for line widths. Call `painter.resize()` after window changes, and drop the painter before closing the window.
 
+Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the codepoints the Runtime lists in `phosphor-icons.json`. When `painter.fonts.has_phosphor()` is true, `painter.phosphor(glyph, cx, cy, size, weight, color)` draws one centered on a point; otherwise draw one of rayui's vector [`icons`](src/icons.rs) instead. The bundled fonts have no icons.
+
+### Zoom
+
+`App::zoom` (or `Painter::zoom` followed by `painter.resize()`) draws everything larger: at 1.2 the screen holds a sixth fewer logical units, as in Gizlet OS's Comfort layout. The Gallery's Settings tab switches between 100%, 120% and 140%.
+
+### Raw controls
+
+Programs that map buttons themselves, such as a launcher or a button test, can call [`Controls::read_raw`](src/platform/input.rs) instead of `read`. It returns the controllers, the keyboard's equivalent buttons and typed text before the A/B swap or auto-repeat. Buttons the system already handles for every app, such as Gizlet OS's volume keys on `/dev/input/gizlet-volume-keys`, come apart in `RawInput::system`, so they can be shown without acting on them twice.
+
 ## How it works
 
 Each frame:
@@ -94,7 +104,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`keyboard`](src/keyboard.rs) | The on-screen keyboard |
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
-| [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units, text fitting and wrapping, vector icons |
+| [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units with an optional zoom, text fitting and wrapping, clipping, vector icons and Gizlet Sans's Phosphor icons |
 | [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases, interface sounds, the clock and battery |
 
 ## Running the gallery
@@ -105,7 +115,7 @@ cargo run --example gallery
 
 Keys: arrows move, Enter or Space selects, Escape or Backspace goes back, Q and E switch tabs, Tab (or I) is X, U is Y and `=` is Start. A gamepad and the mouse work too.
 
-The Tokens tab starts with regular and bold mixed-language text, a narrow wrapping sample, and a bilingual button. To compare the faces on desktop, run the gallery with `GIZLET_FONT_DIR` set to a directory containing the Runtime font pair, then run it again with that variable unset.
+The Tokens tab starts with regular and bold mixed-language text, a narrow wrapping sample, and a bilingual button, and ends with the vector icons and a row of Phosphor icons. To compare the faces on desktop, run the gallery with `GIZLET_FONT_DIR` set to a directory containing the Runtime font pair, then run it again with that variable unset; the Phosphor row needs the Runtime fonts.
 
 | Variable | Effect |
 | --- | --- |

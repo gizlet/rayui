@@ -225,6 +225,15 @@ pub fn clock(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
 }
 
 /// A head and shoulders.
+/// A printer with a sheet coming out of it.
+pub fn printer(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    p.rect(cx - s * 0.26, cy - s * 0.42, s * 0.52, s * 0.24, s * 0.04, c);
+    p.rect(cx - s * 0.46, cy - s * 0.2, s * 0.92, s * 0.42, s * 0.1, c);
+    p.rect(cx - s * 0.3, cy + s * 0.04, s * 0.6, s * 0.08, 0.0, hole);
+    p.rect(cx - s * 0.26, cy + s * 0.08, s * 0.52, s * 0.36, s * 0.03, c);
+    p.circle(cx + s * 0.3, cy - s * 0.08, s * 0.045, hole);
+}
+
 pub fn person(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.circle(cx, cy - s * 0.17, s * 0.16, c);
     p.ring(cx, cy + s * 0.38, 0.0, s * 0.32, 180.0, 360.0, c);
@@ -365,11 +374,12 @@ pub enum Icon {
     Star,
     Close,
     Terminal,
+    Printer,
     Logo,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 30] = [
+    pub const ALL: [Icon; 31] = [
         Icon::Wifi,
         Icon::Bolt,
         Icon::Grid,
@@ -399,6 +409,7 @@ impl Icon {
         Icon::Star,
         Icon::Close,
         Icon::Terminal,
+        Icon::Printer,
         Icon::Logo,
     ];
 
@@ -435,6 +446,7 @@ impl Icon {
             Icon::Star => star(p, cx, cy, s * 0.46, c),
             Icon::Close => cross_circle(p, cx, cy, s, c),
             Icon::Terminal => terminal(p, cx, cy, s, c, hole),
+            Icon::Printer => printer(p, cx, cy, s, c, hole),
             Icon::Logo => logo(p, cx, cy, s, c, hole),
         }
     }
