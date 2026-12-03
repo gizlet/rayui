@@ -325,6 +325,22 @@ enum Held {
 }
 
 impl Held {
+    /// Every held control, in the order its actions are reported.
+    const ORDER: [Held; 12] = [
+        Held::Move(Dir::Up),
+        Held::Move(Dir::Down),
+        Held::Move(Dir::Left),
+        Held::Move(Dir::Right),
+        Held::Activate,
+        Held::Back,
+        Held::Secondary,
+        Held::Tertiary,
+        Held::Page(-1),
+        Held::Page(1),
+        Held::Menu,
+        Held::Select,
+    ];
+
     fn action(self) -> Action {
         match self {
             Held::Move(d) => Action::Move(d),
@@ -430,14 +446,22 @@ struct Repeater {
 impl Repeater {
     /// Adds this frame's actions to `out`: each control in `presses` (pressed
     /// since the last frame, held now or not), each newly held control in
-    /// `down`, and repeats of held directions.
+    /// `down`, and repeats of held directions. Actions come in one order
+    /// whatever reported them, moves first, so a move and an activation in
+    /// the same frame activate what the move reaches.
     fn step(&mut self, presses: &[Held], down: &[Held], dt: f32, out: &mut Vec<Action>) {
         let mut next_held = Vec::new();
-        out.extend(presses.iter().map(|h| h.action()));
-        for &h in down {
+        for h in Held::ORDER {
+            let held = down.contains(&h);
             if presses.contains(&h) {
-                // A fresh press that is still held: its repeats start over.
-                next_held.push((h, 0.0, REPEAT_DELAY));
+                out.push(h.action());
+                if held {
+                    // A fresh press that is still held: its repeats start over.
+                    next_held.push((h, 0.0, REPEAT_DELAY));
+                }
+                continue;
+            }
+            if !held {
                 continue;
             }
             match self.held_for.iter().find(|(x, _, _)| *x == h) {
@@ -763,5 +787,19 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         r.step(&[], &[Held::Move(Dir::Right)], 0.2, &mut out);
         assert_eq!(out, [Action::Move(Dir::Right)], "repeats after the delay");
+    }
+
+    #[test]
+    fn moves_come_before_activation_whatever_reported_them() {
+        let mut r = Repeater::default();
+        // A tapped on the handheld while the stick is pushed down.
+        let mut out = Vec::new();
+        r.step(&[Held::Activate], &[Held::Move(Dir::Down)], 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
+        // A held on a pad and Down on the keyboard.
+        let mut r = Repeater::default();
+        let mut out = Vec::new();
+        r.step(&[], &[Held::Activate, Held::Move(Dir::Down)], 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
     }
 }

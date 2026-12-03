@@ -75,6 +75,17 @@ const MAP: [(usize, Button); 20] = [
     (KEY_POWER, Button::Power),
 ];
 
+/// The D-pad direction a hat axis `code` at `value` points in, if any.
+fn hat_button(code: usize, value: i32) -> Option<Button> {
+    match (code, value.signum()) {
+        (ABS_HAT0X, -1) => Some(Button::Left),
+        (ABS_HAT0X, 1) => Some(Button::Right),
+        (ABS_HAT0Y, -1) => Some(Button::Up),
+        (ABS_HAT0Y, 1) => Some(Button::Down),
+        _ => None,
+    }
+}
+
 /// `_IOC(_IOC_READ, 'E', nr, size)`.
 fn eviocg(nr: u64, size: usize) -> u64 {
     (2 << 30) | ((size as u64) << 16) | ((b'E' as u64) << 8) | nr
@@ -210,7 +221,15 @@ impl Device {
                         }
                         self.keys[code] = e.value != 0;
                     }
-                    EV_ABS if code < ABS_CNT => self.abs[code].value = e.value,
+                    EV_ABS if code < ABS_CNT => {
+                        // A hat D-pad pressed into a direction it was not in.
+                        if let Some(b) = hat_button(code, e.value) {
+                            if hat_button(code, self.abs[code].value) != Some(b) {
+                                presses.set(b);
+                            }
+                        }
+                        self.abs[code].value = e.value;
+                    }
                     _ => {}
                 }
             }
@@ -235,20 +254,9 @@ impl Device {
                 }
             }
         }
-        if self.has_abs[ABS_HAT0X] {
-            let v = self.abs[ABS_HAT0X].value;
-            if v < 0 {
-                pad.set(Button::Left);
-            } else if v > 0 {
-                pad.set(Button::Right);
-            }
-        }
-        if self.has_abs[ABS_HAT0Y] {
-            let v = self.abs[ABS_HAT0Y].value;
-            if v < 0 {
-                pad.set(Button::Up);
-            } else if v > 0 {
-                pad.set(Button::Down);
+        for code in [ABS_HAT0X, ABS_HAT0Y] {
+            if let Some(b) = hat_button(code, self.abs[code].value).filter(|_| self.has_abs[code]) {
+                pad.set(b);
             }
         }
         for (slot, code) in [ABS_X, ABS_Y, ABS_RX, ABS_RY].into_iter().enumerate() {
@@ -325,11 +333,15 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    #[test]
-    fn taps_released_in_the_same_batch_are_still_presses() {
+    /// A gamepad that also has the system's volume keys and a hat D-pad,
+    /// read from the other end of a socket.
+    fn test_device() -> (Device, UnixStream) {
         let (reader, writer) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
-        let mut device = Device {
+        let mut has_abs = [false; ABS_CNT];
+        has_abs[ABS_HAT0X] = true;
+        has_abs[ABS_HAT0Y] = true;
+        let device = Device {
             path: String::new(),
             fd: reader.into(),
             name: String::new(),
@@ -337,26 +349,38 @@ mod tests {
             system_volume: true,
             keys: vec![false; KEY_CNT],
             abs: [Abs::default(); ABS_CNT],
-            has_abs: [false; ABS_CNT],
+            has_abs,
         };
-        // Left and A tapped, the system's volume key tapped, and X only repeating.
-        let transitions = [
-            (BTN_DPAD_LEFT, 1),
-            (BTN_DPAD_LEFT, 0),
-            (BTN_EAST, 1),
-            (BTN_EAST, 0),
-            (KEY_VOLUMEUP, 1),
-            (KEY_VOLUMEUP, 0),
-            (BTN_NORTH, 2),
-        ];
-        for (code, value) in transitions {
+        (device, writer)
+    }
+
+    fn send(writer: &UnixStream, events: &[(u16, usize, i32)]) {
+        for &(type_, code, value) in events {
             let mut event: libc::input_event = unsafe { std::mem::zeroed() };
-            event.type_ = EV_KEY;
+            event.type_ = type_;
             event.code = code as u16;
             event.value = value;
             let size = std::mem::size_of_val(&event);
             assert_eq!(unsafe { libc::write(writer.as_raw_fd(), (&raw const event).cast(), size) }, size as isize);
         }
+    }
+
+    #[test]
+    fn taps_released_in_the_same_batch_are_still_presses() {
+        let (mut device, writer) = test_device();
+        // Left and A tapped, the system's volume key tapped, and X only repeating.
+        send(
+            &writer,
+            &[
+                (EV_KEY, BTN_DPAD_LEFT, 1),
+                (EV_KEY, BTN_DPAD_LEFT, 0),
+                (EV_KEY, BTN_EAST, 1),
+                (EV_KEY, BTN_EAST, 0),
+                (EV_KEY, KEY_VOLUMEUP, 1),
+                (EV_KEY, KEY_VOLUMEUP, 0),
+                (EV_KEY, BTN_NORTH, 2),
+            ],
+        );
         let mut presses = RawPad::default();
         assert!(device.read(&mut presses));
         assert!(presses.down(Button::Left) && presses.down(Button::A));
@@ -367,5 +391,39 @@ mod tests {
         let mut next = RawPad::default();
         assert!(device.read(&mut next));
         assert!(!next.buttons.contains(&true), "a press counts once");
+    }
+
+    #[test]
+    fn hat_taps_released_in_the_same_batch_are_still_presses() {
+        let (mut device, writer) = test_device();
+        // Down tapped; Right pushed, swung to Left and back to neutral.
+        send(
+            &writer,
+            &[
+                (EV_ABS, ABS_HAT0Y, 1),
+                (EV_ABS, ABS_HAT0Y, 0),
+                (EV_ABS, ABS_HAT0X, 1),
+                (EV_ABS, ABS_HAT0X, -1),
+                (EV_ABS, ABS_HAT0X, 0),
+            ],
+        );
+        let mut presses = RawPad::default();
+        assert!(device.read(&mut presses));
+        assert!(presses.down(Button::Down) && presses.down(Button::Right) && presses.down(Button::Left));
+        assert_eq!(presses.buttons.iter().filter(|&&pressed| pressed).count(), 3);
+        let (mut held, mut system) = (RawPad::default(), RawPad::default());
+        device.apply(&mut held, &mut system);
+        assert!(!held.buttons.contains(&true), "back at neutral");
+        // Held Up shows as held; another report of it is not a new press.
+        send(&writer, &[(EV_ABS, ABS_HAT0Y, -1)]);
+        let mut presses = RawPad::default();
+        assert!(device.read(&mut presses));
+        assert!(presses.down(Button::Up));
+        send(&writer, &[(EV_ABS, ABS_HAT0Y, -1)]);
+        let mut again = RawPad::default();
+        assert!(device.read(&mut again));
+        assert!(!again.buttons.contains(&true));
+        device.apply(&mut held, &mut system);
+        assert!(held.down(Button::Up));
     }
 }
