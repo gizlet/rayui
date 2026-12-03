@@ -326,6 +326,11 @@ impl Runtime {
         for &p in &input.pointer {
             self.pointer(layout, p, theme, now, &mut msgs);
         }
+        // What lies under a resting mouse changes when the layout or its
+        // scale does; the input mode stays as it is.
+        if let (Some(InputMode::Pointer), Some((x, y))) = (self.mode, input.hover) {
+            self.hovered = layout.hit(x, y).map(|i| layout.nodes[i].id);
+        }
         if self.reveal && self.mode() == InputMode::Pad {
             self.reveal_focus(layout, focus);
         }
@@ -817,6 +822,36 @@ mod tests {
         assert!(rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0).is_empty());
         assert_eq!(rt.focus, Some(l.nodes[3].id));
         assert_eq!(rt.mode(), InputMode::Pad);
+    }
+
+    #[test]
+    fn a_resting_mouse_hovers_what_is_under_it_now() {
+        let el = list();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        let moved = Input {
+            pointer: vec![Pointer::Move { id: 0, x: 50.0, y: 130.0 }],
+            hover: Some((50.0, 130.0)),
+            ..Input::default()
+        };
+        rt.process(&l, &moved, &theme, 0.0);
+        let first = rt.hovered;
+        assert_eq!(first, Some(l.nodes[3].id));
+        // A zoom puts the same window point at another logical position.
+        rt.process(&l, &Input { hover: Some((50.0, 250.0)), ..Input::default() }, &theme, 0.0);
+        assert_eq!(rt.hovered, Some(l.nodes[5].id));
+        assert_eq!(rt.mode(), InputMode::Pointer);
+        // While the pad is in use, a resting mouse changes nothing.
+        rt.process(
+            &l,
+            &Input { actions: vec![Action::Move(Dir::Down)], hover: Some((50.0, 250.0)), ..Input::default() },
+            &theme,
+            0.0,
+        );
+        rt.process(&l, &Input { hover: Some((50.0, 130.0)), ..Input::default() }, &theme, 0.0);
+        assert_eq!(rt.mode(), InputMode::Pad);
+        assert_eq!(rt.hovered, Some(l.nodes[5].id));
     }
 
     #[test]

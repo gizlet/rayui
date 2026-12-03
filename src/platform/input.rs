@@ -177,6 +177,9 @@ pub struct Input {
     /// Anything is held down: the frame is not idle.
     pub busy: bool,
     pub raw: RawPad,
+    /// Where the mouse rests, in logical units, once it has been seen. A
+    /// zoom or resize moves it in logical units without a [`Pointer::Move`].
+    pub hover: Option<(f32, f32)>,
 }
 
 impl Input {
@@ -506,6 +509,7 @@ impl Controls {
 
         self.read_mouse(scale, &mut input.pointer);
         input.busy |= self.mouse_down;
+        input.hover = self.mouse.map(|(x, y)| (x / scale, y / scale));
         input.raw = raw.merged();
         input
     }
