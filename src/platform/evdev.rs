@@ -271,8 +271,14 @@ pub struct Evdev {
 }
 
 impl Evdev {
-    /// Reads pending events, adding the buttons pressed since the last poll to `presses`.
-    pub fn poll(&mut self, time: f64, presses: &mut RawPad) {
+    /// Reads pending events.
+    pub fn poll(&mut self, time: f64) {
+        self.poll_presses(time, &mut RawPad::default());
+    }
+
+    /// Reads pending events, adding the buttons pressed since the last poll
+    /// to `presses`, including ones released again before this poll.
+    pub fn poll_presses(&mut self, time: f64, presses: &mut RawPad) {
         if self.scanned.is_none_or(|t| time - t > 2.0) {
             self.scanned = Some(time);
             self.scan();

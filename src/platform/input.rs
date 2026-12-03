@@ -585,7 +585,7 @@ impl Controls {
         self.presses = RawPad::default();
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         let own = {
-            self.evdev.poll(time, &mut self.presses);
+            self.evdev.poll_presses(time, &mut self.presses);
             self.evdev.state(&mut input.pad, &mut input.system)
         };
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
