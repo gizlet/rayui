@@ -182,8 +182,10 @@ impl Device {
         Some(Device { path: path.to_string(), fd, name, gamepad, system_volume, keys, abs, has_abs })
     }
 
-    /// Applies pending events. False when the device is gone.
-    fn read(&mut self) -> bool {
+    /// Applies pending events, adding each button that went down to
+    /// `presses`, even if it went up again in the same batch. False when the
+    /// device is gone.
+    fn read(&mut self, presses: &mut RawPad) -> bool {
         let mut events: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
         loop {
             let size = std::mem::size_of_val(&events);
@@ -198,7 +200,16 @@ impl Device {
             for e in &events[..count] {
                 let code = e.code as usize;
                 match e.type_ {
-                    EV_KEY if code < KEY_CNT && e.value != 2 => self.keys[code] = e.value != 0,
+                    EV_KEY if code < KEY_CNT && e.value != 2 => {
+                        if e.value == 1 && !self.keys[code] {
+                            if let Some(&(_, b)) = MAP.iter().find(|&&(key, _)| key == code) {
+                                if !self.system_handles(b) {
+                                    presses.set(b);
+                                }
+                            }
+                        }
+                        self.keys[code] = e.value != 0;
+                    }
                     EV_ABS if code < ABS_CNT => self.abs[code].value = e.value,
                     _ => {}
                 }
@@ -209,10 +220,15 @@ impl Device {
         }
     }
 
+    /// The system acts on this device's volume keys for every app.
+    fn system_handles(&self, b: Button) -> bool {
+        self.system_volume && matches!(b, Button::VolumeUp | Button::VolumeDown)
+    }
+
     fn apply(&self, pad: &mut RawPad, system: &mut RawPad) {
         for (code, b) in MAP {
             if self.keys[code] {
-                if self.system_volume && matches!(b, Button::VolumeUp | Button::VolumeDown) {
+                if self.system_handles(b) {
                     system.set(b);
                 } else {
                     pad.set(b);
@@ -255,12 +271,13 @@ pub struct Evdev {
 }
 
 impl Evdev {
-    pub fn poll(&mut self, time: f64) {
+    /// Reads pending events, adding the buttons pressed since the last poll to `presses`.
+    pub fn poll(&mut self, time: f64, presses: &mut RawPad) {
         if self.scanned.is_none_or(|t| time - t > 2.0) {
             self.scanned = Some(time);
             self.scan();
         }
-        self.devices.retain_mut(Device::read);
+        self.devices.retain_mut(|d| d.read(presses));
     }
 
     fn scan(&mut self) {
@@ -294,5 +311,55 @@ impl Evdev {
             }
         }
         self.devices.iter().any(|d| d.gamepad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn taps_released_in_the_same_batch_are_still_presses() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut device = Device {
+            path: String::new(),
+            fd: reader.into(),
+            name: String::new(),
+            gamepad: true,
+            system_volume: true,
+            keys: vec![false; KEY_CNT],
+            abs: [Abs::default(); ABS_CNT],
+            has_abs: [false; ABS_CNT],
+        };
+        // Left and A tapped, the system's volume key tapped, and X only repeating.
+        let transitions = [
+            (BTN_DPAD_LEFT, 1),
+            (BTN_DPAD_LEFT, 0),
+            (BTN_EAST, 1),
+            (BTN_EAST, 0),
+            (KEY_VOLUMEUP, 1),
+            (KEY_VOLUMEUP, 0),
+            (BTN_NORTH, 2),
+        ];
+        for (code, value) in transitions {
+            let mut event: libc::input_event = unsafe { std::mem::zeroed() };
+            event.type_ = EV_KEY;
+            event.code = code as u16;
+            event.value = value;
+            let size = std::mem::size_of_val(&event);
+            assert_eq!(unsafe { libc::write(writer.as_raw_fd(), (&raw const event).cast(), size) }, size as isize);
+        }
+        let mut presses = RawPad::default();
+        assert!(device.read(&mut presses));
+        assert!(presses.down(Button::Left) && presses.down(Button::A));
+        assert_eq!(presses.buttons.iter().filter(|&&pressed| pressed).count(), 2);
+        let (mut held, mut system) = (RawPad::default(), RawPad::default());
+        device.apply(&mut held, &mut system);
+        assert!(!held.buttons.contains(&true) && !system.buttons.contains(&true), "all released");
+        let mut next = RawPad::default();
+        assert!(device.read(&mut next));
+        assert!(!next.buttons.contains(&true), "a press counts once");
     }
 }
