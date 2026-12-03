@@ -263,6 +263,9 @@ pub enum ShellPart {
     BottomBar,
     /// A toast's distance from the bottom.
     ToastArea,
+    /// An on-screen keyboard's keys and field: as tall as the density's
+    /// controls, or less when the screen is too short for the sheet.
+    KeyboardControl,
 }
 
 impl ShellPart {
@@ -278,6 +281,9 @@ impl ShellPart {
             ShellPart::BottomBar => el.height = Size::Fixed(d.bottom_bar),
             ShellPart::ToastArea => {
                 el.padding = Insets { top: 0.0, right: 0.0, bottom: d.bottom_bar + 18.0, left: 0.0 }
+            }
+            ShellPart::KeyboardControl => {
+                el.height = Size::Fixed(crate::keyboard::control_height(d, crate::app::viewport().1))
             }
         }
     }

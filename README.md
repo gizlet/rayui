@@ -68,7 +68,7 @@ fn main() {
 
 ### Fonts
 
-On Gizlet OS, rayui uses `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf` from the Runtime directory named by `GIZLET_FONT_DIR`. Existing components pick them up automatically. Bold also supplies the display weight. If the directory is unset or the font pair cannot be loaded, rayui keeps using Inter, Space Grotesk, and Droid Sans Fallback. The web always uses these bundled faces.
+On Gizlet OS, rayui uses `GizletSans-Regular.ttf` and `GizletSans-Bold.ttf` from the Runtime directory named by `GIZLET_FONT_DIR`. Existing components pick them up automatically. Bold also supplies the display weight. Text in Gizlet Sans is centered 0.375 em above the baseline, where its capitals and Han characters sit together; the bundled faces center on their capitals. If the directory is unset or the font pair cannot be loaded, rayui keeps using Inter, Space Grotesk, and Droid Sans Fallback. The web always uses these bundled faces.
 
 Self-drawn Rust + raylib apps can reuse the same text path with [`Fonts::new`](src/platform/fonts.rs) and [`Painter::new`](src/paint.rs) after opening a raylib window. Seed `Fonts` with known labels, call `painter.fonts.ensure()` for new text before `painter.begin_frame()`, then use `painter.measure()`, `painter.text()` or `painter.text_center()` with `Weight::Regular` or `Weight::Bold`. `painter.wrap()` uses the same face for line widths. Call `painter.resize()` after window changes, and drop the painter before closing the window.
 
@@ -76,7 +76,7 @@ Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the c
 
 ### Zoom
 
-`App::zoom` (or `Painter::zoom` followed by `painter.resize()`) draws everything larger: at 1.2 the screen holds a sixth fewer logical units, as in Gizlet OS's Comfort layout. The Gallery's Settings tab switches between 100%, 120% and 140%.
+`App::zoom` (or `Painter::zoom` followed by `painter.resize()`) draws everything larger: at 1.2 the screen holds a sixth fewer logical units, as in Gizlet OS's Comfort layout. The on-screen keyboard shortens its keys when the screen is too short for it. The Gallery's Settings tab switches between 100%, 120% and 140%.
 
 ### Raw controls
 

@@ -85,6 +85,11 @@ pub fn viewport() -> (f32, f32) {
     VIEWPORT.with(|v| v.get())
 }
 
+/// Sets what [`viewport`] returns, before each frame's view.
+pub(crate) fn set_viewport(w: f32, h: f32) {
+    VIEWPORT.with(|v| v.set((w, h)));
+}
+
 /// What `update` and `tick` can ask of the runtime.
 pub struct Cx {
     /// Seconds since start.
@@ -334,7 +339,7 @@ impl<A: App> Runner<A> {
         let ticked = self.app.tick(&mut cx);
 
         let screen = Rect::new(0.0, 0.0, self.painter.w, self.painter.h);
-        VIEWPORT.with(|v| v.set((screen.w, screen.h)));
+        set_viewport(screen.w, screen.h);
         let mut el = self.app.view();
         apply_density(&mut el, &theme);
         let msgs = {

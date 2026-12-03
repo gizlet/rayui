@@ -51,6 +51,7 @@ impl Weight {
 
 struct RuntimeFace {
     bytes: Vec<u8>,
+    /// Where text is centered, as a fraction of the size from the top.
     midline: f32,
     /// Where the middle of a Phosphor icon sits, as a fraction of the size from the top.
     phosphor_middle: f32,
@@ -64,10 +65,12 @@ impl RuntimeFace {
         if !bytes.starts_with(b"\0\x01\0\0") || font.tables().glyf.is_none() || font.glyph_index('?').is_none() {
             return None;
         }
-        let midline = cap_middle(&bytes);
-        // Phosphor draws each icon in a square em whose middle Gizlet Sans
-        // places 0.437 em above the baseline.
-        let phosphor_middle = baseline(&bytes) - 0.437 * em(&bytes)?;
+        // Gizlet Sans centers its capitals and Han characters together about
+        // 0.375 em above the baseline, and the middle of Phosphor's square
+        // icons 0.437 em above it.
+        let (baseline, em) = (baseline(&bytes), em(&bytes)?);
+        let midline = baseline - 0.375 * em;
+        let phosphor_middle = baseline - 0.437 * em;
         Some(Self { bytes, midline, phosphor_middle })
     }
 }
@@ -243,7 +246,9 @@ impl Fonts {
         fonts
     }
 
-    /// The active face's cap midline as a fraction of its size.
+    /// Where the active face's text is centered, as a fraction of its size
+    /// from the top: the bundled faces' cap midline, or Gizlet Sans's
+    /// midline shared by its capitals and Han characters.
     pub fn midline(&self, weight: Weight) -> f32 {
         self.system.as_ref().map_or_else(|| weight.midline(), |system| system.face(weight).midline)
     }
@@ -351,9 +356,10 @@ mod tests {
 
         assert!(missing.is_none());
         assert!(truncated.is_none());
-        assert_eq!(valid.face(Weight::Regular).midline, Weight::Regular.midline());
-        assert_eq!(valid.face(Weight::Bold).midline, Weight::Display.midline());
-        // Inter: 1984 / 2478 - 0.437 × 2048 / 2478.
+        // Inter: (1984 - 0.375 × 2048) / 2478; Space Grotesk: (984 - 0.375 × 1000) / 1276.
+        assert!((valid.face(Weight::Regular).midline - 0.4907).abs() < 1e-3);
+        assert!((valid.face(Weight::Bold).midline - 0.4773).abs() < 1e-3);
+        // Inter: (1984 - 0.437 × 2048) / 2478.
         assert!((valid.face(Weight::Regular).phosphor_middle - 0.4395).abs() < 1e-3);
         assert!(std::ptr::eq(valid.face(Weight::Bold), valid.face(Weight::Display)));
     }
