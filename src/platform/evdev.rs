@@ -171,9 +171,14 @@ impl Device {
         let mut held = [0u8; KEY_CNT / 8];
         unsafe { libc::ioctl(raw, eviocg(0x18, held.len()) as _, held.as_mut_ptr()) };
         let keys = (0..KEY_CNT).map(|k| bit(&held, k)).collect();
-        let system_volume = std::env::var("GIZLET_VOLUME_KEYS_DEVICE").is_ok_and(|device| device == path)
-            || std::fs::canonicalize("/dev/input/gizlet-volume-keys")
-                .is_ok_and(|device| device == std::path::Path::new(path));
+        // The configured device, or the default, may be a symlink to the node.
+        let configured = std::env::var_os("GIZLET_VOLUME_KEYS_DEVICE").filter(|device| !device.is_empty());
+        let system_volume = [configured.as_deref(), Some("/dev/input/gizlet-volume-keys".as_ref())]
+            .into_iter()
+            .flatten()
+            .any(|device| {
+                device == path || std::fs::canonicalize(device).is_ok_and(|node| node == std::path::Path::new(path))
+            });
         Some(Device { path: path.to_string(), fd, name, gamepad, system_volume, keys, abs, has_abs })
     }
 

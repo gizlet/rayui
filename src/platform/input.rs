@@ -453,6 +453,8 @@ pub struct Controls {
     pub swap_ab: bool,
     repeater: Repeater,
     gate: KeyGate,
+    /// The mouse's last position in window points, which a change of scale
+    /// (a zoom or a resize) does not move.
     mouse: Option<(f32, f32)>,
     mouse_down: bool,
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -584,12 +586,11 @@ impl Controls {
         let (x, y) = (m.x / scale, m.y / scale);
         let pressed = unsafe { ffi::IsMouseButtonPressed(ffi::MouseButton::MOUSE_BUTTON_LEFT as i32) };
         let released = unsafe { ffi::IsMouseButtonReleased(ffi::MouseButton::MOUSE_BUTTON_LEFT as i32) };
-        let moved = self.mouse.is_some_and(|(px, py)| (px - x).abs() > 0.01 || (py - y).abs() > 0.01);
         // The first position is where raylib put the cursor, not a movement.
-        if self.mouse.is_some() && moved {
+        if mouse_moved(self.mouse, (m.x, m.y)) {
             out.push(Pointer::Move { id: 0, x, y });
         }
-        self.mouse = Some((x, y));
+        self.mouse = Some((m.x, m.y));
         if pressed {
             self.mouse_down = true;
             out.push(Pointer::Down { id: 0, x, y });
@@ -605,9 +606,21 @@ impl Controls {
     }
 }
 
+/// Whether the mouse moved from `last` to `now`, both in window points.
+fn mouse_moved(last: Option<(f32, f32)>, now: (f32, f32)) -> bool {
+    last.is_some_and(|(px, py)| (px - now.0).abs() > 0.01 || (py - now.1).abs() > 0.01)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_mouse_moving_is_a_movement() {
+        assert!(!mouse_moved(None, (40.0, 30.0)), "the first position");
+        assert!(!mouse_moved(Some((40.0, 30.0)), (40.0, 30.0)), "a zoom or resize keeps window points");
+        assert!(mouse_moved(Some((40.0, 30.0)), (41.0, 30.0)));
+    }
 
     #[test]
     fn keys_type_in_text_mode_except_the_arrows() {
