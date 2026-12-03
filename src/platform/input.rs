@@ -325,6 +325,22 @@ enum Held {
 }
 
 impl Held {
+    /// Every held control, in the order its actions are reported.
+    const ORDER: [Held; 12] = [
+        Held::Move(Dir::Up),
+        Held::Move(Dir::Down),
+        Held::Move(Dir::Left),
+        Held::Move(Dir::Right),
+        Held::Activate,
+        Held::Back,
+        Held::Secondary,
+        Held::Tertiary,
+        Held::Page(-1),
+        Held::Page(1),
+        Held::Menu,
+        Held::Select,
+    ];
+
     fn action(self) -> Action {
         match self {
             Held::Move(d) => Action::Move(d),
@@ -428,9 +444,26 @@ struct Repeater {
 }
 
 impl Repeater {
-    fn step(&mut self, down: &[Held], dt: f32, out: &mut Vec<Action>) {
+    /// Adds this frame's actions to `out`: each control in `presses` (pressed
+    /// since the last frame, held now or not), each newly held control in
+    /// `down`, and repeats of held directions. Actions come in one order
+    /// whatever reported them, moves first, so a move and an activation in
+    /// the same frame activate what the move reaches.
+    fn step(&mut self, presses: &[Held], down: &[Held], dt: f32, out: &mut Vec<Action>) {
         let mut next_held = Vec::new();
-        for &h in down {
+        for h in Held::ORDER {
+            let held = down.contains(&h);
+            if presses.contains(&h) {
+                out.push(h.action());
+                if held {
+                    // A fresh press that is still held: its repeats start over.
+                    next_held.push((h, 0.0, REPEAT_DELAY));
+                }
+                continue;
+            }
+            if !held {
+                continue;
+            }
             match self.held_for.iter().find(|(x, _, _)| *x == h) {
                 None => {
                     out.push(h.action());
@@ -456,6 +489,8 @@ pub struct Controls {
     pub swap_ab: bool,
     repeater: Repeater,
     gate: KeyGate,
+    /// Buttons the handheld's devices pressed since the previous read.
+    presses: RawPad,
     /// The mouse's last position in window points, which a change of scale
     /// (a zoom or a resize) does not move.
     mouse: Option<(f32, f32)>,
@@ -476,6 +511,7 @@ impl Controls {
             swap_ab,
             repeater: Repeater::default(),
             gate: KeyGate::default(),
+            presses: RawPad::default(),
             mouse: None,
             mouse_down: false,
             #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -504,14 +540,25 @@ impl Controls {
         let mut down = Vec::new();
         held_of(&raw.pad, self.swap_ab, &mut down);
         held_of(&raw.keys, false, &mut down);
-        self.repeater.step(&down, dt, &mut input.actions);
-        input.busy = !down.is_empty();
+        let mut pressed = Vec::new();
+        held_of(&self.presses, self.swap_ab, &mut pressed);
+        self.repeater.step(&pressed, &down, dt, &mut input.actions);
+        input.busy = !down.is_empty() || !pressed.is_empty();
 
         self.read_mouse(scale, &mut input.pointer);
         input.busy |= self.mouse_down;
         input.hover = self.mouse.map(|(x, y)| (x / scale, y / scale));
         input.raw = raw.merged();
         input
+    }
+
+    /// Buttons the handheld's own controllers pressed since the previous
+    /// [`Controls::read_raw`], including ones released again before it, so a
+    /// quick tap between two frames is not lost. A and B are not swapped, and
+    /// the volume keys the system handles are left out. What is held now is
+    /// in [`RawInput::pad`]. Only Gizlet OS's evdev devices report presses.
+    pub fn presses(&self) -> &RawPad {
+        &self.presses
     }
 
     /// Reads this frame's buttons, sticks and typing without turning them into
@@ -559,9 +606,10 @@ impl Controls {
         }
 
         // The handheld's own devices replace raylib's view of the same gamepad.
+        self.presses = RawPad::default();
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         let own = {
-            self.evdev.poll(time);
+            self.evdev.poll_presses(time, &mut self.presses);
             self.evdev.state(&mut input.pad, &mut input.system)
         };
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
@@ -711,12 +759,47 @@ mod tests {
         let mut r = Repeater::default();
         let down = [Held::Move(Dir::Down), Held::Activate];
         let mut out = Vec::new();
-        r.step(&down, 0.016, &mut out);
+        r.step(&[], &down, 0.016, &mut out);
         assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
         out.clear();
         for _ in 0..30 {
-            r.step(&down, 0.02, &mut out);
+            r.step(&[], &down, 0.02, &mut out);
         }
         assert!(out.len() >= 2 && out.iter().all(|a| *a == Action::Move(Dir::Down)), "{out:?}");
+    }
+
+    #[test]
+    fn quick_taps_between_frames_each_act_once() {
+        let mut r = Repeater::default();
+        // Two taps, each pressed and released between two frames.
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            r.step(&[Held::Activate], &[], 0.1, &mut out);
+            assert_eq!(out, [Action::Activate]);
+        }
+        // A press still held when the frame reads it acts once, and its
+        // repeats start from the press.
+        let mut out = Vec::new();
+        r.step(&[Held::Move(Dir::Right)], &[Held::Move(Dir::Right)], 0.1, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Right)]);
+        out.clear();
+        r.step(&[], &[Held::Move(Dir::Right)], 0.2, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        r.step(&[], &[Held::Move(Dir::Right)], 0.2, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Right)], "repeats after the delay");
+    }
+
+    #[test]
+    fn moves_come_before_activation_whatever_reported_them() {
+        let mut r = Repeater::default();
+        // A tapped on the handheld while the stick is pushed down.
+        let mut out = Vec::new();
+        r.step(&[Held::Activate], &[Held::Move(Dir::Down)], 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
+        // A held on a pad and Down on the keyboard.
+        let mut r = Repeater::default();
+        let mut out = Vec::new();
+        r.step(&[], &[Held::Activate, Held::Move(Dir::Down)], 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
     }
 }
