@@ -1,6 +1,6 @@
 [package]
 name = "rayui"
-version = "0.1.1"
+version = "0.2.0"
 description = "Gizlet-style declarative UI for Rust and raylib: gamepad-first, pointer-ready, one layout for every screen"
 edition = "2021"
 license = "MIT"

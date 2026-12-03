@@ -23,6 +23,12 @@ const GAMES: [(&str, &str, u32, Icon); 8] = [
 
 const LANGUAGES: [&str; 3] = ["English", "简体中文", "日本語"];
 const QUALITIES: [&str; 3] = ["Battery saver", "Balanced", "Smooth"];
+const ZOOMS: [(&str, f32); 3] = [("100%", 1.0), ("120%", 1.2), ("140%", 1.4)];
+
+/// Phosphor icons from the Runtime's Gizlet Sans: game-controller,
+/// squares-four, shopping-bag, gear-six, power and printer, named in its
+/// phosphor-icons.json.
+const PHOSPHOR: [char; 6] = ['\u{e26e}', '\u{e464}', '\u{e416}', '\u{e272}', '\u{e3da}', '\u{e3dc}'];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Route {
@@ -52,6 +58,7 @@ enum Msg {
     Dark,
     Comfortable,
     Accent(i8),
+    Zoom(i8),
     Sounds,
     Downloading,
 }
@@ -62,6 +69,7 @@ struct Gallery {
     dark: bool,
     comfortable: bool,
     accent: usize,
+    zoom: usize,
     sounds: bool,
     wifi: bool,
     bluetooth: bool,
@@ -88,6 +96,7 @@ impl Default for Gallery {
             dark: true,
             comfortable: false,
             accent: 0,
+            zoom: 0,
             sounds: true,
             wifi: true,
             bluetooth: false,
@@ -322,6 +331,21 @@ impl Gallery {
                 .focusable(),
             section("Icons"),
             grid(columns * 2, icons).gap(8.0).fill_width(),
+            section("Phosphor icons in Gizlet Sans"),
+            custom(|p, r, _| {
+                let c = p.colors();
+                if !p.fonts.has_phosphor() {
+                    let note = "Run with GIZLET_FONT_DIR set to the Runtime's share/fonts";
+                    p.text_mid(note, r.x, r.cy(), 20.0, Weight::Regular, c.on_surface_variant);
+                    return;
+                }
+                let step = (r.w / PHOSPHOR.len() as f32).min(96.0);
+                for (i, glyph) in PHOSPHOR.iter().enumerate() {
+                    p.phosphor(*glyph, r.x + step * (i as f32 + 0.5), r.cy(), 46.0, Weight::Bold, c.on_surface);
+                }
+            })
+            .fill_width()
+            .height(Size::Fixed(64.0)),
         ])
         .gap(14.0);
         scrolling(content, 1100.0)
@@ -337,6 +361,11 @@ impl Gallery {
                 .with_switch(self.comfortable)
                 .on_press(Msg::Comfortable),
             list_row("Brand color").icon(Icon::Sun).choice(ACCENTS[self.accent].0).on_adjust(Msg::Accent),
+            list_row("Zoom")
+                .icon(Icon::Globe)
+                .detail("Everything larger, so the screen holds less")
+                .choice(ZOOMS[self.zoom].0)
+                .on_adjust(Msg::Zoom),
             section("Sound"),
             list_row("Interface sounds").icon(Icon::Speaker).with_switch(self.sounds).on_press(Msg::Sounds),
             section("About"),
@@ -401,6 +430,10 @@ impl App for Gallery {
 
     fn title(&self) -> String {
         "rayui gallery".into()
+    }
+
+    fn zoom(&self) -> f32 {
+        ZOOMS[self.zoom].1
     }
 
     fn theme(&self) -> Theme {
@@ -500,6 +533,7 @@ impl App for Gallery {
             Msg::Dark => self.dark = !self.dark,
             Msg::Comfortable => self.comfortable = !self.comfortable,
             Msg::Accent(d) => self.accent = (self.accent as i8 + d).rem_euclid(ACCENTS.len() as i8) as usize,
+            Msg::Zoom(d) => self.zoom = (self.zoom as i8 + d).rem_euclid(ZOOMS.len() as i8) as usize,
             Msg::Sounds => self.sounds = !self.sounds,
             Msg::Downloading => {
                 if self.progress >= 1.0 {

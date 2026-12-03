@@ -4,7 +4,9 @@
 //! `scale` maps units to window points, so a 640×480 handheld, a 1280×720
 //! window and a 4K monitor all see 720 units of height, a portrait 480×640
 //! panel sees 720 units of width, and wider screens get more units. `dpi`
-//! maps points to pixels on high-density displays.
+//! maps points to pixels on high-density displays. A `zoom` above 1 draws
+//! everything larger: the short side then holds `720 / zoom` units and the
+//! long side at least `960 / zoom`.
 
 use crate::platform::fonts::{Fonts, Weight};
 use crate::theme::{alpha, ColorScheme, Theme};
@@ -18,8 +20,15 @@ pub const MIN_LONG_SIDE: f32 = 960.0;
 
 /// The scale and logical size for a window of `sw`×`sh` points.
 pub fn logical_size(sw: f32, sh: f32) -> (f32, f32, f32) {
+    zoomed_logical_size(sw, sh, 1.0)
+}
+
+/// The scale and logical size for a window of `sw`×`sh` points with
+/// everything drawn `zoom` times as large.
+pub fn zoomed_logical_size(sw: f32, sh: f32, zoom: f32) -> (f32, f32, f32) {
     let (short, long) = if sh <= sw { (sh, sw) } else { (sw, sh) };
-    let scale = (short / SHORT_SIDE).min(long / MIN_LONG_SIDE).max(0.05);
+    let zoom = zoom.max(0.5);
+    let scale = (short * zoom / SHORT_SIDE).min(long * zoom / MIN_LONG_SIDE).max(0.05);
     (scale, sw / scale, sh / scale)
 }
 
@@ -106,6 +115,9 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
 pub struct Painter {
     pub scale: f32,
     pub dpi: f32,
+    /// How much larger than the default layout everything is drawn; 1 by
+    /// default. [`Painter::resize`] applies a change.
+    pub zoom: f32,
     /// Logical width and height.
     pub w: f32,
     pub h: f32,
@@ -144,6 +156,7 @@ impl Painter {
         let mut p = Painter {
             scale: 1.0,
             dpi: 1.0,
+            zoom: 1.0,
             w: MIN_LONG_SIDE,
             h: SHORT_SIDE,
             theme,
@@ -163,11 +176,11 @@ impl Painter {
         self.theme.colors
     }
 
-    /// Recomputes the scale from the window size. True when it changed.
+    /// Recomputes the scale from the window size and the zoom. True when it changed.
     pub fn resize(&mut self) -> bool {
         let (sw, sh) = unsafe { (ffi::GetScreenWidth() as f32, ffi::GetScreenHeight() as f32) };
         let dpi = unsafe { ffi::GetWindowScaleDPI().x }.max(1.0);
-        let (scale, w, h) = logical_size(sw.max(1.0), sh.max(1.0));
+        let (scale, w, h) = zoomed_logical_size(sw.max(1.0), sh.max(1.0), self.zoom);
         let changed = (scale - self.scale).abs() > 1e-4
             || (dpi - self.dpi).abs() > 1e-4
             || (w - self.w).abs() > 0.5
@@ -444,6 +457,20 @@ impl Painter {
         self.text(text, right - w, cy - size * self.fonts.midline(weight), size, weight, c)
     }
 
+    /// Draws `glyph`, one of Phosphor's icons in the Runtime's Gizlet Sans, at
+    /// text size `size` centered on (cx, cy). The icon's square is one em,
+    /// about three quarters of the size. Without Gizlet Sans it draws nothing
+    /// and returns false; check [`Fonts::has_phosphor`] to draw something else.
+    pub fn phosphor(&mut self, glyph: char, cx: f32, cy: f32, size: f32, weight: Weight, c: Color) -> bool {
+        let Some(middle) = self.fonts.phosphor_middle(weight) else {
+            return false;
+        };
+        let text = glyph.to_string();
+        let w = self.measure(&text, size, weight);
+        self.text(&text, cx - w / 2.0, cy - size * middle, size, weight, c);
+        true
+    }
+
     /// `text` shortened with an ellipsis to fit `max_w`.
     pub fn fit(&mut self, text: &str, max_w: f32, size: f32, weight: Weight) -> String {
         fit(self, text, max_w, size, weight)
@@ -496,6 +523,15 @@ mod tests {
         // Square-ish screens keep at least 960 units along the long side.
         let (_, w, h) = logical_size(800.0, 720.0);
         assert!(w >= 960.0 && h < w);
+    }
+
+    #[test]
+    fn zoom_draws_everything_larger() {
+        assert_eq!(zoomed_logical_size(640.0, 480.0, 1.0), logical_size(640.0, 480.0));
+        let (s, w, h) = zoomed_logical_size(640.0, 480.0, 1.2);
+        assert!((s - 0.8).abs() < 1e-6 && (w - 800.0).abs() < 1e-3 && (h - 600.0).abs() < 1e-3);
+        let (_, w, h) = zoomed_logical_size(480.0, 640.0, 1.2);
+        assert!((w - 600.0).abs() < 1e-3 && (h - 800.0).abs() < 1e-3);
     }
 
     #[test]

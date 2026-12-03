@@ -46,6 +46,13 @@ pub trait App: 'static {
         Theme::default()
     }
 
+    /// How much larger than the default layout everything is drawn, such as
+    /// 1.2 for a larger interface; read every frame. The screen then holds
+    /// fewer logical units, so layouts that adapt to [`viewport`] show less.
+    fn zoom(&self) -> f32 {
+        1.0
+    }
+
     fn title(&self) -> String {
         "rayui".into()
     }
@@ -76,6 +83,11 @@ thread_local! {
 /// side is 720 and the long side at least 960.
 pub fn viewport() -> (f32, f32) {
     VIEWPORT.with(|v| v.get())
+}
+
+/// Sets what [`viewport`] returns, before each frame's view.
+pub(crate) fn set_viewport(w: f32, h: f32) {
+    VIEWPORT.with(|v| v.set((w, h)));
 }
 
 /// What `update` and `tick` can ask of the runtime.
@@ -299,6 +311,7 @@ impl<A: App> Runner<A> {
         let now = unsafe { ffi::GetTime() };
         let dt = ((now - self.last) as f32).clamp(0.0, 0.1);
         self.last = now;
+        self.painter.zoom = self.app.zoom();
         let resized = self.painter.resize();
         self.painter.begin_frame();
         let theme = self.app.theme();
@@ -326,7 +339,7 @@ impl<A: App> Runner<A> {
         let ticked = self.app.tick(&mut cx);
 
         let screen = Rect::new(0.0, 0.0, self.painter.w, self.painter.h);
-        VIEWPORT.with(|v| v.set((screen.w, screen.h)));
+        set_viewport(screen.w, screen.h);
         let mut el = self.app.view();
         apply_density(&mut el, &theme);
         let msgs = {

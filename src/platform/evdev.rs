@@ -5,6 +5,12 @@
 //! mapping, so the launcher reads Linux's standard gamepad codes itself:
 //! BTN_EAST is A, BTN_SOUTH B, BTN_NORTH X and BTN_WEST Y. Keyboards are
 //! left to raylib. Devices are rescanned every two seconds for hotplug.
+//!
+//! Gizlet OS changes the volume itself when the keys of
+//! `/dev/input/gizlet-volume-keys` (or `GIZLET_VOLUME_KEYS_DEVICE`) are
+//! pressed, whatever app is in front. Those keys are reported apart, as
+//! [`RawInput::system`](super::input::RawInput::system), so an app can show
+//! them without acting on them a second time.
 
 use super::input::{Button, RawPad};
 use std::ffi::CStr;
@@ -117,6 +123,8 @@ struct Device {
     fd: OwnedFd,
     name: String,
     gamepad: bool,
+    /// The system turns this device's volume keys into volume changes.
+    system_volume: bool,
     keys: Vec<bool>,
     abs: [Abs; ABS_CNT],
     has_abs: [bool; ABS_CNT],
@@ -163,7 +171,15 @@ impl Device {
         let mut held = [0u8; KEY_CNT / 8];
         unsafe { libc::ioctl(raw, eviocg(0x18, held.len()) as _, held.as_mut_ptr()) };
         let keys = (0..KEY_CNT).map(|k| bit(&held, k)).collect();
-        Some(Device { path: path.to_string(), fd, name, gamepad, keys, abs, has_abs })
+        // The configured device, or the default, may be a symlink to the node.
+        let configured = std::env::var_os("GIZLET_VOLUME_KEYS_DEVICE").filter(|device| !device.is_empty());
+        let system_volume = [configured.as_deref(), Some("/dev/input/gizlet-volume-keys".as_ref())]
+            .into_iter()
+            .flatten()
+            .any(|device| {
+                device == path || std::fs::canonicalize(device).is_ok_and(|node| node == std::path::Path::new(path))
+            });
+        Some(Device { path: path.to_string(), fd, name, gamepad, system_volume, keys, abs, has_abs })
     }
 
     /// Applies pending events. False when the device is gone.
@@ -193,10 +209,14 @@ impl Device {
         }
     }
 
-    fn apply(&self, pad: &mut RawPad) {
+    fn apply(&self, pad: &mut RawPad, system: &mut RawPad) {
         for (code, b) in MAP {
             if self.keys[code] {
-                pad.set(b);
+                if self.system_volume && matches!(b, Button::VolumeUp | Button::VolumeDown) {
+                    system.set(b);
+                } else {
+                    pad.set(b);
+                }
             }
         }
         if self.has_abs[ABS_HAT0X] {
@@ -264,10 +284,11 @@ impl Evdev {
         self.devices.iter().filter(|d| d.gamepad).map(|d| d.name.clone()).collect()
     }
 
-    /// Adds the devices' state to `pad`; true when a gamepad is among them.
-    pub fn state(&self, pad: &mut RawPad) -> bool {
+    /// Adds the devices' state to `pad`, and the keys the system handles to
+    /// `system`; true when a gamepad is among the devices.
+    pub fn state(&self, pad: &mut RawPad, system: &mut RawPad) -> bool {
         for d in &self.devices {
-            d.apply(pad);
+            d.apply(pad, system);
             if d.gamepad && pad.name.is_none() {
                 pad.name = Some(d.name.clone());
             }
