@@ -107,7 +107,7 @@ fn live(w: &Widget) -> bool {
 /// Sets the sizes of the shell's parts from the density.
 pub(crate) fn apply_density<M>(el: &mut Element<M>, theme: &Theme) {
     if let Some(part) = el.shell {
-        part.apply(el, &theme.density);
+        part.apply(el, theme);
     }
     for c in &mut el.children {
         apply_density(c, theme);

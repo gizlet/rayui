@@ -269,8 +269,9 @@ pub enum ShellPart {
 }
 
 impl ShellPart {
-    /// Sets `el`'s size and padding from `d`.
-    pub(crate) fn apply<M>(self, el: &mut Element<M>, d: &crate::theme::Density) {
+    /// Sets `el`'s size and padding from the theme's density.
+    pub(crate) fn apply<M>(self, el: &mut Element<M>, theme: &crate::theme::Theme) {
+        let d = &theme.density;
         match self {
             ShellPart::TopBar => {
                 el.height = Size::Fixed(d.top_bar);
@@ -283,7 +284,7 @@ impl ShellPart {
                 el.padding = Insets { top: 0.0, right: 0.0, bottom: d.bottom_bar + 18.0, left: 0.0 }
             }
             ShellPart::KeyboardControl => {
-                el.height = Size::Fixed(crate::keyboard::control_height(d, crate::app::viewport().1))
+                el.height = Size::Fixed(crate::keyboard::control_height(theme, crate::app::viewport().1))
             }
         }
     }

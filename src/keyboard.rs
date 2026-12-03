@@ -12,7 +12,7 @@ use crate::geom::Insets;
 use crate::icons::Icon;
 use crate::platform::input::TextInput;
 use crate::shell::{ShellPart, Strings};
-use crate::theme::{Density, Role, Type, TypeScale};
+use crate::theme::{Role, Theme, Type};
 use crate::widgets::{column, field, key, row, stack, text};
 use std::rc::Rc;
 
@@ -26,10 +26,10 @@ const ROW_GAP: f32 = 8.0;
 const ABOVE: f32 = 24.0;
 
 /// The height of the keys and the field on a screen `screen_h` units tall:
-/// the density's control height, or less, so the sheet fits when a zoom
-/// leaves fewer units, but never under 36.
-pub(crate) fn control_height(d: &Density, screen_h: f32) -> f32 {
-    let title = TypeScale::gizlet().title;
+/// the theme's control height, or less, so the sheet with the theme's title
+/// fits when a zoom leaves fewer units, but never under 36.
+pub(crate) fn control_height(theme: &Theme, screen_h: f32) -> f32 {
+    let (d, title) = (&theme.density, theme.text(Type::Title));
     let fixed = 2.0 * SHEET_PAD + title.size * title.line + 2.0 * SHEET_GAP + (ROWS - 1.0) * ROW_GAP + ABOVE;
     d.control_height.min((screen_h - fixed) / (ROWS + 1.0)).max(36.0)
 }
@@ -216,23 +216,30 @@ mod tests {
     fn the_sheet_fits_a_short_screen_at_touch_density() {
         use crate::geom::Rect;
         use crate::layout::{layout, tests::Mono, LayoutCx};
-        use crate::theme::Theme;
+        use crate::platform::fonts::Weight;
+        use crate::theme::{Density, TextStyle};
 
         // Touch density keeps its controls on a full-height screen.
-        assert_eq!(control_height(&Density::comfortable(), 720.0), 72.0);
-        assert_eq!(control_height(&Density::compact(), 720.0), 58.0);
-        // At 140% zoom a 4:3 screen holds 514 units of height.
+        assert_eq!(control_height(&Theme::default().with_density(Density::comfortable()), 720.0), 72.0);
+        assert_eq!(control_height(&Theme::default(), 720.0), 58.0);
+        // At 140% zoom a 4:3 screen holds 514 units of height, with the
+        // default title and with an app's much larger one.
         let (w, h) = (686.0, 720.0 / 1.4);
         crate::app::set_viewport(w, h);
-        let theme = Theme::default().with_density(Density::comfortable());
-        let mut el = Keyboard::new("Name", "").view(|m| m);
-        crate::runtime::apply_density(&mut el, &theme);
-        let no_scroll = |_| 0.0;
-        let mut cx = LayoutCx { theme: &theme, measure: &mut Mono, offset: &no_scroll };
-        let l = layout(&el, Rect::new(0.0, 0.0, w, h), &mut cx);
-        let top = l.nodes.iter().map(|n| n.rect.y).fold(f32::INFINITY, f32::min);
-        let bottom = l.nodes.iter().map(|n| n.rect.bottom()).fold(0.0, f32::max);
-        assert!(top >= -0.01 && bottom <= h + 0.01, "the sheet spans {top}..{bottom} of {h}");
+        let default = Theme::default().with_density(Density::comfortable());
+        let mut large = default;
+        large.typography.title = TextStyle::new(72.0, Weight::Display);
+        for theme in [default, large] {
+            let mut el = Keyboard::new("Name", "").view(|m| m);
+            crate::runtime::apply_density(&mut el, &theme);
+            let no_scroll = |_| 0.0;
+            let mut cx = LayoutCx { theme: &theme, measure: &mut Mono, offset: &no_scroll };
+            let l = layout(&el, Rect::new(0.0, 0.0, w, h), &mut cx);
+            let top = l.nodes.iter().map(|n| n.rect.y).fold(f32::INFINITY, f32::min);
+            let bottom = l.nodes.iter().map(|n| n.rect.bottom()).fold(0.0, f32::max);
+            let title = theme.typography.title.size;
+            assert!(top >= -0.01 && bottom <= h + 0.01, "title {title}: the sheet spans {top}..{bottom} of {h}");
+        }
         crate::app::set_viewport(1280.0, 720.0);
     }
 
