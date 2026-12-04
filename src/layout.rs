@@ -490,12 +490,14 @@ impl<M> Layout<'_, M> {
         Some(i)
     }
 
-    /// The topmost scrolling container under (x, y).
+    /// The topmost scrolling container under (x, y). Scrollers inside a
+    /// carousel's cards are not where they are drawn, so the wheel passes
+    /// over them to what holds the carousel.
     pub fn scroller_at(&self, x: f32, y: f32) -> Option<usize> {
         let range = self.active_range();
         range.clone().rev().find(|&i| {
             let n = &self.nodes[i];
-            n.el.scroll && n.rect.contains(x, y) && n.clip.contains(x, y)
+            n.el.scroll && n.rect.contains(x, y) && n.clip.contains(x, y) && !self.in_carousel(i)
         })
     }
 

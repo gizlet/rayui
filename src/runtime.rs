@@ -836,7 +836,10 @@ impl Runtime {
             at = layout.nodes[s].scroller;
         }
         let range = layout.active_range();
-        range.clone().rev().any(|s| layout.nodes[s].el.scroll && self.scroll_by(layout, s, dir))
+        range
+            .clone()
+            .rev()
+            .any(|s| layout.nodes[s].el.scroll && !layout.in_carousel(s) && self.scroll_by(layout, s, dir))
     }
 
     /// Scrolls container `s` a step toward `dir` when it can; true when it moved.
@@ -2063,5 +2066,79 @@ mod tests {
         assert_eq!(card_clip(&l, root, scroller + 1), Some(l.nodes[scroller].rect));
         let last = l.nodes[scroller].end - 1;
         assert!(l.nodes[last].rect.intersect(&l.nodes[scroller].rect).is_empty(), "the last line is out of view");
+    }
+
+    #[test]
+    fn a_picker_opens_on_its_option_whatever_a_menu_left() {
+        let theme = Theme::default();
+        let view = |sheet: u8| -> Element<Msg> {
+            let body = column((0..4).map(|i| button(format!("{i}")).on_press(Msg::Press(i))));
+            let overlay: Option<Element<Msg>> = match sheet {
+                1 => Some(
+                    crate::shell::menu("Game")
+                        .item(None, "Open", Msg::Press(10))
+                        .item(None, "Star", Msg::Press(11))
+                        .on_back(Msg::Back)
+                        .into(),
+                ),
+                2 => Some(
+                    crate::shell::picker("Language", vec!["a".into(), "b".into(), "c".into()], 0, Msg::Tab)
+                        .on_back(Msg::Back)
+                        .into(),
+                ),
+                _ => None,
+            };
+            shelled(crate::shell::page("p").body(body).overlay(overlay).into())
+        };
+        let picked = |rt: &Runtime, l: &Layout<Msg>| {
+            let i = l.index_of(rt.focus.unwrap()).unwrap();
+            matches!(&l.nodes[i].el.widget, Widget::ListRow { trailing: Trailing::Radio(true), .. })
+        };
+        let mut rt = Runtime::new();
+        let (page, menu, picker) = (view(0), view(1), view(2));
+        rt.validate_focus(&lay(&page, 960.0, 720.0), 0.0);
+        let l = lay(&menu, 960.0, 720.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        // Closed, then the picker opened later.
+        rt.validate_focus(&lay(&page, 960.0, 720.0), 0.0);
+        let l = lay(&picker, 960.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert!(picked(&rt, &l), "after the menu closed");
+        rt.process(&l, &input(&[Action::Move(Dir::Down), Action::Back]), &theme, 0.0);
+        let l = lay(&menu, 960.0, 720.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        // The menu turned into the picker in one frame.
+        let l = lay(&picker, 960.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert!(picked(&rt, &l), "straight from the menu");
+    }
+
+    #[test]
+    fn the_wheel_over_a_carousel_scrolls_what_holds_it() {
+        use crate::element::Size;
+        let cards = (0..3u8)
+            .map(|i| {
+                column([column((0..20).map(|k| text(format!("{i}.{k}")))).scroll().height(Size::Fixed(200.0))])
+                    .on_press(Msg::Press(i))
+            })
+            .collect();
+        let el: Element<Msg> =
+            column([carousel(0, cards, Msg::Tab), spacer().height(Size::Fixed(2000.0))]).scroll().fill();
+        let l = lay(&el, 960.0, 720.0);
+        let r = l.nodes[carousel_node(&l)].rect;
+        assert_eq!(l.scroller_at(r.cx(), r.cy()), Some(0), "the page, not a card");
+        let mut rt = Runtime::new();
+        // The focus lands on the carousel first; then the wheel turns.
+        rt.process(&l, &Input::default(), &Theme::default(), 0.0);
+        let wheel =
+            Input { pointer: vec![Pointer::Wheel { x: r.cx(), y: r.cy(), dx: 0.0, dy: 120.0 }], ..Input::default() };
+        rt.process(&l, &wheel, &Theme::default(), 0.0);
+        assert_eq!(rt.scroll[&l.nodes[0].id].target, 120.0);
+        assert!(l
+            .nodes
+            .iter()
+            .filter(|n| n.el.scroll)
+            .skip(1)
+            .all(|n| rt.scroll.get(&n.id).is_none_or(|s| s.target == 0.0)));
     }
 }

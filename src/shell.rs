@@ -400,7 +400,8 @@ impl<M: Clone + 'static> From<Dialog<M>> for Element<M> {
 
 /// A sheet rising above the hint bar with a title and rows that scroll in
 /// it: what menus and pickers are made of.
-fn sheet<M: Clone + 'static>(title: String, rows: Vec<Element<M>>, on_back: Option<M>) -> Element<M> {
+fn sheet<M: Clone + 'static>(kind: &str, title: String, rows: Vec<Element<M>>, on_back: Option<M>) -> Element<M> {
+    let key = (kind.to_string(), title.clone());
     let mut inner = column::<M>([]).fill_width();
     if !title.is_empty() {
         // The title lines up with the rows' text, which starts a row's padding in.
@@ -413,7 +414,10 @@ fn sheet<M: Clone + 'static>(title: String, rows: Vec<Element<M>>, on_back: Opti
     let mut scrim = Element::new(Widget::Scrim).fill();
     scrim.on.tap = on_back.clone();
     let area = stack([sheet]).fill().align(Align::Center).justify(Justify::End).shell(ShellPart::SheetArea);
-    let mut root = stack([scrim, area]).fill().modal().appear();
+    let mut root = stack([scrim, area]).fill().modal().appear().key(key);
+    // A sheet opens on its autofocus row, the menu's first action or the
+    // picker's option, never where an earlier sheet left the focus.
+    root.focus_scope = false;
     if let Some(b) = on_back {
         root = root.on_back(b);
     }
@@ -468,7 +472,7 @@ impl<M: Clone + 'static> Menu<M> {
 
 impl<M: Clone + 'static> From<Menu<M>> for Element<M> {
     fn from(m: Menu<M>) -> Element<M> {
-        sheet(m.title, m.items, m.on_back)
+        sheet("menu", m.title, m.items, m.on_back)
     }
 }
 
@@ -513,7 +517,7 @@ impl<M: Clone + 'static> Picker<M> {
 
 impl<M: Clone + 'static> From<Picker<M>> for Element<M> {
     fn from(p: Picker<M>) -> Element<M> {
-        sheet(p.title, p.rows, p.on_back)
+        sheet("picker", p.title, p.rows, p.on_back)
     }
 }
 
