@@ -91,13 +91,63 @@ struct Turning {
     swing: Spring,
     /// The front card as the runtime last set or saw it.
     selected: usize,
+    /// The app's selection and card count when the runtime last followed them.
+    app: usize,
+    n: usize,
     born: f64,
     drag: Option<Drag>,
 }
 
 impl Turning {
-    fn new(selected: usize, now: f64) -> Turning {
-        Turning { pos: Spring::at(selected as f32), swing: Spring::default(), selected, born: now, drag: None }
+    fn new(sh: &Shelf, now: f64) -> Turning {
+        Turning {
+            pos: Spring::at(sh.selected as f32),
+            swing: Spring::default(),
+            selected: sh.selected,
+            app: sh.selected,
+            n: sh.n,
+            born: now,
+            drag: None,
+        }
+    }
+
+    /// The front card: the runtime's, unless the app chose another or
+    /// changed the cards since the runtime last followed it.
+    fn front(&self, sh: &Shelf) -> usize {
+        if self.n != sh.n || self.app != sh.selected {
+            sh.selected
+        } else {
+            self.selected
+        }
+    }
+
+    /// Follows the app: a new card count puts the row on its selection; a
+    /// card the app chose turns the row the short way round to it.
+    fn follow(&mut self, sh: &Shelf) {
+        if self.n != sh.n {
+            self.n = sh.n;
+            self.app = sh.selected;
+            self.selected = sh.selected;
+            self.pos = Spring::at(sh.selected as f32);
+            if let Some(g) = self.drag.as_mut() {
+                g.pos0 = sh.selected as f32;
+                g.x0 = g.last_x;
+            }
+            return;
+        }
+        self.app = sh.selected;
+        if self.selected != sh.selected && self.drag.is_none() {
+            let mut delta = sh.selected as i32 - self.selected as i32;
+            if sh.wraps && sh.n > 0 {
+                let count = sh.n as i32;
+                delta = delta.rem_euclid(count);
+                if delta > count / 2 {
+                    delta -= count;
+                }
+            }
+            self.pos.target += delta as f32;
+            self.selected = sh.selected;
+        }
     }
 }
 
@@ -510,15 +560,19 @@ impl Runtime {
 
     /// The element whose handlers the focus's buttons use: itself, or a
     /// focused carousel's front card.
+    /// A disabled front card acts for nothing: the carousel itself answers,
+    /// which has only its ancestors' handlers.
     fn acting<M>(&self, layout: &Layout<M>, i: usize) -> usize {
-        match shelf(layout, i) {
-            Some(sh) => children(layout, i).get(sh.selected).copied().unwrap_or(i),
-            None => i,
+        let Some(sh) = shelf(layout, i) else { return i };
+        let front = self.carousels.get(&layout.nodes[i].id).map_or(sh.selected, |t| t.front(&sh));
+        match children(layout, i).get(front) {
+            Some(&k) if !layout.nodes[k].el.disabled => k,
+            _ => i,
         }
     }
 
-    fn turning(&mut self, layout_id: Id, selected: usize, now: f64) -> &mut Turning {
-        self.carousels.entry(layout_id).or_insert_with(|| Turning::new(selected, now))
+    fn turning(&mut self, id: Id, sh: &Shelf, now: f64) -> &mut Turning {
+        self.carousels.entry(id).or_insert_with(|| Turning::new(sh, now))
     }
 
     /// Turns carousel `i` by `by` cards, or nudges it at either end of a row
@@ -529,7 +583,8 @@ impl Runtime {
             return;
         }
         let n = sh.n as i32;
-        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+        let st = self.turning(layout.nodes[i].id, &sh, now);
+        st.follow(&sh);
         let cur = st.selected as i32;
         let to = if sh.wraps { cur + by } else { (cur + by).clamp(0, n - 1) };
         let toward = by.signum() as f32;
@@ -547,17 +602,30 @@ impl Runtime {
         }
     }
 
-    /// A pointer let go of carousel `i` at `x`: a drag settles on a card, a
-    /// click selects a side card or presses the front one.
-    fn release_carousel<M: Clone>(&mut self, layout: &Layout<M>, i: usize, x: f32, now: f64, msgs: &mut Vec<M>) {
+    /// A pointer let go of carousel `i` at (x, y): a drag settles on a card,
+    /// a click on a card selects a side card or presses the front one. A
+    /// carousel a modal covered since the press does neither.
+    #[allow(clippy::too_many_arguments)]
+    fn release_carousel<M: Clone>(
+        &mut self,
+        layout: &Layout<M>,
+        i: usize,
+        x: f32,
+        y: f32,
+        now: f64,
+        msgs: &mut Vec<M>,
+    ) {
         let Some(sh) = shelf(layout, i) else { return };
-        if sh.n == 0 {
+        let node = &layout.nodes[i];
+        let reachable = layout.reachable(i, &layout.active_range());
+        let st = self.turning(node.id, &sh, now);
+        let drag = st.drag.take();
+        if sh.n == 0 || !reachable {
+            // The row springs back to its card.
             return;
         }
-        let r = layout.nodes[i].rect;
+        let r = node.rect;
         let unit = 0.98 * sh.card.0 * sh.s;
-        let st = self.turning(layout.nodes[i].id, sh.selected, now);
-        let drag = st.drag.take();
         if let Some(g) = drag.filter(|g| g.moved) {
             let mut to = (st.pos.value - g.v / unit * 0.18).round();
             if !sh.wraps {
@@ -573,18 +641,22 @@ impl Runtime {
             }
             return;
         }
+        if !(r.contains(x, y) && node.clip.contains(x, y)) {
+            return;
+        }
         let pos = st.pos.value;
         let hit = visible_cards(pos, sh.n, sh.wraps)
             .into_iter()
             .filter(|&(_, d)| {
                 let p = sh.places.place(d);
+                let (w, h) = (sh.card.0 * sh.s * p[1], sh.card.1 * sh.s * p[1]);
                 let cx = r.cx() + p[0] * sh.card.0 * sh.s;
-                (x - cx).abs() <= sh.card.0 * sh.s * p[1] / 2.0
+                (x - cx).abs() <= w / 2.0 && (y - r.cy()).abs() <= h / 2.0
             })
             .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
         match hit {
             Some((_, d)) if d.round() as i32 == 0 => {
-                let front = children(layout, i).get(sh.selected).copied();
+                let front = Some(self.acting(layout, i)).filter(|&k| k != i);
                 if let Some((m, _)) = front.and_then(|k| layout.nodes[k].el.on.press.as_ref()) {
                     msgs.push(m.clone());
                     self.sounds.push(Sfx::Confirm);
@@ -623,7 +695,12 @@ impl Runtime {
                                 self.drag_carousel(layout, i, x, now)
                             }
                             Some(i) => self.drag(layout, i, x, theme, msgs),
-                            None => self.pressed = None,
+                            None => {
+                                self.pressed = None;
+                                if let Some(t) = self.carousels.get_mut(&pid) {
+                                    t.drag = None;
+                                }
+                            }
                         }
                     }
                 }
@@ -636,7 +713,7 @@ impl Runtime {
                         self.set_focus(layout, i, now);
                     }
                     if let Some(sh) = shelf(layout, i) {
-                        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+                        let st = self.turning(layout.nodes[i].id, &sh, now);
                         let pos0 = st.pos.value;
                         st.drag = Some(Drag { x0: x, pos0, moved: false, last_x: x, last_t: now, v: 0.0 });
                     }
@@ -650,7 +727,7 @@ impl Runtime {
                 }
                 self.pressed = None;
                 if let Some(i) = layout.index_of(pid).filter(|&i| shelf(layout, i).is_some()) {
-                    self.release_carousel(layout, i, x, now, msgs);
+                    self.release_carousel(layout, i, x, y, now, msgs);
                     return;
                 }
                 let Some(i) = layout.hit(x, y).filter(|&i| layout.nodes[i].id == pid) else { return };
@@ -691,7 +768,7 @@ impl Runtime {
     fn drag_carousel<M>(&mut self, layout: &Layout<M>, i: usize, x: f32, now: f64) {
         let Some(sh) = shelf(layout, i) else { return };
         let unit = 0.98 * sh.card.0 * sh.s;
-        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+        let st = self.turning(layout.nodes[i].id, &sh, now);
         let Some(g) = st.drag.as_mut() else { return };
         if (x - g.x0).abs() > 6.0 {
             g.moved = true;
@@ -828,20 +905,8 @@ impl Runtime {
         for (i, n) in layout.nodes.iter().enumerate() {
             let Some(sh) = shelf(layout, i) else { continue };
             shelves.insert(n.id);
-            let st = self.carousels.entry(n.id).or_insert_with(|| Turning::new(sh.selected, now));
-            // The app chose another card: turn the short way round to it.
-            if st.selected != sh.selected && st.drag.is_none() {
-                let mut delta = sh.selected as i32 - st.selected as i32;
-                if sh.wraps && sh.n > 0 {
-                    let count = sh.n as i32;
-                    delta = delta.rem_euclid(count);
-                    if delta > count / 2 {
-                        delta -= count;
-                    }
-                }
-                st.pos.target += delta as f32;
-                st.selected = sh.selected;
-            }
+            let st = self.carousels.entry(n.id).or_insert_with(|| Turning::new(&sh, now));
+            st.follow(&sh);
             if !sh.wraps && st.drag.is_none() {
                 st.pos.target = sh.selected as f32;
             }
@@ -1056,7 +1121,7 @@ impl Runtime {
         let Some(sh) = shelf(layout, i) else { return };
         let node = &layout.nodes[i];
         let cards = children(layout, i);
-        let st = self.carousels.get(&node.id).copied().unwrap_or_else(|| Turning::new(sh.selected, now));
+        let st = self.carousels.get(&node.id).copied().unwrap_or_else(|| Turning::new(&sh, now));
         let age = (now - st.born) as f32;
         let appear = ease_out_back(age / p.theme.motion.entrance.max(0.01));
         let fade = ease_out_cubic(age / 0.25);
@@ -1065,14 +1130,18 @@ impl Runtime {
         let px = p.scale * p.dpi * s;
         let (tw, th) = (((cw + 2.0 * CARD_PAD) * px).round() as u32, ((ch + 2.0 * CARD_PAD) * px).round() as u32);
         let shown = visible_cards(st.pos.value, sh.n, sh.wraps);
-        let card_states = States { disabled: states.disabled, ..States::default() };
         let mut faces = Vec::with_capacity(shown.len());
         for (slot, &(k, d)) in shown.iter().enumerate() {
             let Some(&root) = cards.get(k) else { continue };
             let r = layout.nodes[root].rect;
             let origin = (CARD_PAD - r.x, CARD_PAD - r.y);
             let tex = p.paint_target((node.id, slot), tw, th, origin, px, |p| {
-                for n in &layout.nodes[root..layout.nodes[root].end] {
+                for c in root..layout.nodes[root].end {
+                    let n = &layout.nodes[c];
+                    // Disabled cards and their parts are drawn disabled.
+                    let disabled = states.disabled
+                        || layout.ancestry(c).take_while(|&k| k >= root).any(|k| layout.nodes[k].el.disabled);
+                    let card_states = States { disabled, ..States::default() };
                     let anim = self.anim.get(&n.id).copied().unwrap_or(0.0);
                     let cx = DrawCx { states: card_states, anim, status, hints, swap_ab };
                     draw(p, &n.el.widget, n.rect, &cx);
@@ -1842,5 +1911,73 @@ mod tests {
         }
         assert!(t < 3.0, "still moving after 3 s");
         assert_eq!(rt.carousels.values().next().unwrap().pos.value, 1.0);
+    }
+
+    #[test]
+    fn a_disabled_front_card_answers_neither_buttons_nor_clicks() {
+        let theme = Theme::default();
+        let cards = (0..5u8)
+            .map(|i| tile(format!("game {i}"), crate::theme::rgb(0)).on_press(Msg::Press(i)).disabled(i == 0))
+            .collect();
+        let el = shelled(crate::shell::page("p").body(column([carousel(0, cards, Msg::Tab)]).fill()).into());
+        let l = lay(&el, 960.0, 720.0);
+        let r = l.nodes[carousel_node(&l)].rect;
+        let mut rt = Runtime::new();
+        assert!(rt.process(&l, &input(&[Action::Activate]), &theme, 0.0).is_empty());
+        assert!(rt.process(&l, &click(r.cx(), r.cy()), &theme, 0.0).is_empty());
+        assert!(rt.hints(&l, &Strings::EN).iter().all(|h| h.glyph != Glyph::Activate));
+    }
+
+    #[test]
+    fn a_click_released_off_the_carousel_does_nothing() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let r = l.nodes[carousel_node(&l)].rect;
+        let mut rt = Runtime::new();
+        let off = Input {
+            pointer: vec![
+                Pointer::Down { id: 0, x: r.cx(), y: r.cy() },
+                Pointer::Up { id: 0, x: r.cx(), y: r.bottom() + 40.0 },
+            ],
+            ..Input::default()
+        };
+        assert!(rt.process(&l, &off, &theme, 0.0).is_empty());
+        let corner = click(r.cx(), r.y + 2.0);
+        assert!(rt.process(&l, &corner, &theme, 0.0).is_empty(), "above the front card is not on it");
+    }
+
+    #[test]
+    fn a_new_card_count_puts_the_row_on_its_selection() {
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let eight = shelf_page(7, 8, None);
+        let l = lay(&eight, 960.0, 720.0);
+        assert_eq!(rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0), [Msg::Tab(0)]);
+        let wrapped = shelf_page(0, 8, None);
+        let l = lay(&wrapped, 960.0, 720.0);
+        let mut t = 0.0;
+        while rt.step(&l, &theme, t, 0.016) && t < 3.0 {
+            t += 0.016;
+        }
+        assert_eq!(rt.carousels.values().next().unwrap().pos.value, 8.0, "it turned forward past the end");
+        let seven = shelf_page(0, 7, None);
+        let l = lay(&seven, 960.0, 720.0);
+        rt.step(&l, &theme, t, 0.016);
+        let st = rt.carousels.values().next().unwrap();
+        let shown = visible_cards(st.pos.value, 7, true);
+        assert_eq!(shown.last().unwrap().0, 0, "card 0 is in front, as the app says");
+        assert_eq!(rt.process(&l, &input(&[Action::Activate]), &theme, t), [Msg::Press(0)]);
+    }
+
+    #[test]
+    fn a_turn_and_a_press_in_one_batch_press_the_new_front_card() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        let msgs =
+            rt.process(&l, &input(&[Action::Move(Dir::Right), Action::Activate, Action::Secondary]), &theme, 0.0);
+        assert_eq!(msgs, [Msg::Tab(1), Msg::Press(1), Msg::Press(101)]);
     }
 }
