@@ -115,6 +115,14 @@ pub enum Trailing {
     Spinner,
 }
 
+/// A mark on an icon, button, list row or tile: a count or short word, or a
+/// dot for something new.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Badge {
+    Dot,
+    Text(String),
+}
+
 /// The face of an on-screen keyboard key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyFace {
@@ -155,11 +163,14 @@ pub enum Widget {
         size: f32,
         role: Role,
         color: Option<Color>,
+        badge: Option<Badge>,
     },
+    /// A button; with an empty label, a round icon button.
     Button {
         label: String,
         icon: Option<Icon>,
         style: ButtonStyle,
+        badge: Option<Badge>,
     },
     ListRow {
         label: String,
@@ -167,6 +178,22 @@ pub enum Widget {
         icon: Option<Icon>,
         trailing: Trailing,
         accent: Option<Role>,
+        badge: Option<Badge>,
+    },
+    /// A filter chip.
+    Chip {
+        label: String,
+        selected: bool,
+        icon: Option<Icon>,
+    },
+    /// The outlined track behind a segmented button's segments.
+    SegmentBar,
+    /// One segment; `labels` are all of the bar's, so every segment is as
+    /// wide as the widest.
+    Segment {
+        labels: Rc<Vec<String>>,
+        index: usize,
+        selected: bool,
     },
     /// A section heading above list rows.
     Section(String),
@@ -184,7 +211,7 @@ pub enum Widget {
         subtitle: Option<String>,
         color: Color,
         icon: Option<Icon>,
-        badge: Option<String>,
+        badge: Option<Badge>,
     },
     /// The track behind a row of tabs.
     TabBar,
@@ -576,7 +603,10 @@ impl<M> Element<M> {
 
     pub fn icon(mut self, i: Icon) -> Self {
         match &mut self.widget {
-            Widget::Button { icon, .. } | Widget::ListRow { icon, .. } | Widget::Tile { icon, .. } => *icon = Some(i),
+            Widget::Button { icon, .. }
+            | Widget::ListRow { icon, .. }
+            | Widget::Tile { icon, .. }
+            | Widget::Chip { icon, .. } => *icon = Some(i),
             _ => {}
         }
         self
@@ -606,9 +636,24 @@ impl<M> Element<M> {
         self
     }
 
-    pub fn badge(mut self, b: impl Into<String>) -> Self {
-        if let Widget::Tile { badge, .. } = &mut self.widget {
-            *badge = Some(b.into());
+    /// A text badge, a count or short word, on an icon, button, icon button,
+    /// list row or tile.
+    pub fn badge(self, b: impl Into<String>) -> Self {
+        self.set_badge(Badge::Text(b.into()))
+    }
+
+    /// A dot badge: something is new, without a count.
+    pub fn dot(self) -> Self {
+        self.set_badge(Badge::Dot)
+    }
+
+    fn set_badge(mut self, b: Badge) -> Self {
+        match &mut self.widget {
+            Widget::Icon { badge, .. }
+            | Widget::Button { badge, .. }
+            | Widget::ListRow { badge, .. }
+            | Widget::Tile { badge, .. } => *badge = Some(b),
+            _ => {}
         }
         self
     }

@@ -1125,4 +1125,70 @@ mod tests {
             ]
         );
     }
+
+    fn click_at(x: f32, y: f32) -> Input {
+        Input { pointer: vec![Pointer::Down { id: 0, x, y }, Pointer::Up { id: 0, x, y }], ..Input::default() }
+    }
+
+    #[test]
+    fn an_icon_button_is_square_and_its_hint_names_it() {
+        let el: Element<Msg> =
+            column([icon_button(crate::icons::Icon::Gear).on_press_hint(Msg::Press(1), "Settings")]).fill();
+        let l = lay(&el, 400.0, 300.0);
+        let d = Theme::default().density;
+        assert_eq!((l.nodes[1].rect.w, l.nodes[1].rect.h), (d.control_height, d.control_height));
+        let mut rt = Runtime::new();
+        rt.validate_focus(&l, 0.0);
+        let hints = rt.hints(&l, &Strings::EN);
+        assert!(hints.iter().any(|h| h.glyph == Glyph::Activate && h.label == "Settings"), "{hints:?}");
+    }
+
+    #[test]
+    fn badges_keep_icons_the_same_size_and_widen_buttons_evenly() {
+        use crate::icons::Icon;
+        let plain: Element<Msg> = column([icon(Icon::Bag, 40.0), icon_button(Icon::Gear), button("Updates")]);
+        let marked: Element<Msg> =
+            column([icon(Icon::Bag, 40.0).badge("3"), icon_button(Icon::Gear).dot(), button("Updates").badge("2")]);
+        let (a, b) = (lay(&plain, 600.0, 400.0), lay(&marked, 600.0, 400.0));
+        assert_eq!(a.nodes[1].rect, b.nodes[1].rect);
+        assert_eq!(a.nodes[2].rect, b.nodes[2].rect);
+        // Mono measures "2" at 9 wide: the badge is its minimum 26, plus 8 before it.
+        assert_eq!(b.nodes[3].rect.w - a.nodes[3].rect.w, BADGE_H + 8.0);
+    }
+
+    #[test]
+    fn segments_are_as_wide_as_the_widest_take_the_focus_and_select() {
+        let el: Element<Msg> =
+            column([segmented(vec!["Grid".into(), "List".into(), "Compact".into()], 0, Msg::Tab)]).fill();
+        let l = lay(&el, 600.0, 300.0);
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        assert_eq!(l.focusable(), [2, 3, 4]);
+        assert!(l.nodes[2].rect.w == l.nodes[3].rect.w && l.nodes[3].rect.w == l.nodes[4].rect.w);
+        assert_eq!(l.nodes[1].rect.h, theme.density.control_height);
+        let msgs = rt.process(&l, &input(&[Action::Move(Dir::Right), Action::Activate]), &theme, 0.0);
+        assert_eq!(msgs, [Msg::Tab(1)]);
+        let r = l.nodes[4].rect;
+        assert_eq!(rt.process(&l, &click_at(r.cx(), r.cy()), &theme, 0.0), [Msg::Tab(2)]);
+    }
+
+    #[test]
+    fn a_scrolling_row_of_chips_follows_the_focus() {
+        let el: Element<Msg> =
+            column([row((0..12).map(|i| chip(format!("chip {i}"), i == 0).on_press(Msg::Press(i))))
+                .gap(10.0)
+                .scroll()
+                .fill_width()])
+            .fill();
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        for _ in 0..8 {
+            let l = lay(&el, 400.0, 300.0);
+            rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0);
+        }
+        let l = lay(&el, 400.0, 300.0);
+        let target = rt.scroll[&l.nodes[1].id].target;
+        let r = l.nodes[l.index_of(rt.focus.unwrap()).unwrap()].rect;
+        assert!(target > 0.0 && r.x - target >= 0.0 && r.right() - target <= 400.0, "{target} {r:?}");
+    }
 }

@@ -5,10 +5,11 @@ mod draw;
 
 pub(crate) use draw::{draw, DrawCx};
 
-use crate::element::{Axis, ButtonStyle, Container, Element, KeyFace, Trailing, Widget};
+use crate::element::{Axis, Badge, ButtonStyle, Container, Element, KeyFace, Trailing, Widget};
 use crate::geom::Insets;
 use crate::icons::Icon;
 use crate::paint::{wrap, Measure};
+use crate::platform::fonts::Weight;
 use crate::theme::{Role, Theme, Type};
 use raylib_sys::Color;
 use std::rc::Rc;
@@ -52,12 +53,41 @@ pub fn text<M>(s: impl Into<String>) -> Element<M> {
 }
 
 pub fn icon<M>(i: Icon, size: f32) -> Element<M> {
-    Element::new(Widget::Icon { icon: i, size, role: Role::OnSurface, color: None })
+    Element::new(Widget::Icon { icon: i, size, role: Role::OnSurface, color: None, badge: None })
 }
 
 /// A button; filled by default. Give it [`Element::on_press`].
 pub fn button<M>(label: impl Into<String>) -> Element<M> {
-    Element::new(Widget::Button { label: label.into(), icon: None, style: ButtonStyle::Filled })
+    Element::new(Widget::Button { label: label.into(), icon: None, style: ButtonStyle::Filled, badge: None })
+}
+
+/// A round button showing only `icon`, in the Text style by default; change
+/// it with [`Element::button_style`]. It has no label, so give it
+/// [`Element::on_press_hint`] to name what it does in the hint bar.
+pub fn icon_button<M>(icon: Icon) -> Element<M> {
+    Element::new(Widget::Button { label: String::new(), icon: Some(icon), style: ButtonStyle::Text, badge: None })
+}
+
+/// A filter chip, checked when `selected`. Give it [`Element::on_press`] to
+/// toggle it and [`Element::icon`] for a leading icon; a row of chips goes in
+/// a `row(…).scroll()`.
+pub fn chip<M>(label: impl Into<String>, selected: bool) -> Element<M> {
+    Element::new(Widget::Chip { label: label.into(), selected, icon: None })
+}
+
+/// Two to five mutually exclusive choices. Every segment takes the focus;
+/// A or a click sends `on_select` with its index.
+pub fn segmented<M>(labels: Vec<String>, selected: usize, on_select: impl Fn(usize) -> M + 'static) -> Element<M> {
+    let labels = Rc::new(labels);
+    let children = (0..labels.len())
+        .map(|index| {
+            Element::new(Widget::Segment { labels: labels.clone(), index, selected: index == selected })
+                .on_press(on_select(index))
+        })
+        .collect();
+    let mut el = Element::container(Container::Flex(Axis::Row), children);
+    el.widget = Widget::SegmentBar;
+    el.padding(Insets::all(4.0)).align(crate::element::Align::Center)
 }
 
 /// A full-width settings row: a label, an optional detail line and a trailing control.
@@ -68,6 +98,7 @@ pub fn list_row<M>(label: impl Into<String>) -> Element<M> {
         icon: None,
         trailing: Trailing::None,
         accent: None,
+        badge: None,
     })
     .fill_width()
 }
@@ -158,6 +189,29 @@ pub fn custom<M>(
     Element::new(Widget::Custom(Rc::new(f)))
 }
 
+/// A text badge's height and a dot badge's diameter.
+pub(crate) const BADGE_H: f32 = 26.0;
+pub(crate) const DOT: f32 = 12.0;
+/// A badge's text size, bold.
+pub(crate) const BADGE_TEXT: f32 = 18.0;
+/// Room for the check before a selected chip's or segment's label.
+pub(crate) const CHECK_ROOM: f32 = 28.0;
+/// A chip's left and right padding.
+const CHIP_PAD: f32 = 18.0;
+
+/// A badge's width.
+pub(crate) fn badge_width(m: &mut dyn Measure, b: &Badge) -> f32 {
+    match b {
+        Badge::Dot => DOT,
+        Badge::Text(t) => (m.text_width(t, BADGE_TEXT, Weight::Bold) + 16.0).max(BADGE_H),
+    }
+}
+
+/// A chip's height.
+pub(crate) fn chip_height(theme: &Theme) -> f32 {
+    (theme.density.control_height * 0.72).round()
+}
+
 pub(crate) fn line_height(theme: &Theme, t: Type) -> f32 {
     let s = theme.text(t);
     s.size * s.line
@@ -179,13 +233,27 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
             }
         }
         Widget::Icon { size, .. } => (*size, *size),
-        Widget::Button { label, icon, .. } => {
+        Widget::Button { label, .. } if label.is_empty() => (d.control_height.min(max_w), d.control_height),
+        Widget::Button { label, icon, badge, .. } => {
             let s = theme.text(Type::Label);
             let mut w = m.text_width(label, s.size, s.weight) + d.padding * 2.0;
             if icon.is_some() {
                 w += s.size + 10.0;
             }
+            if let Some(b) = badge {
+                w += badge_width(m, b) + 8.0;
+            }
             (w.max(d.control_height * 1.6).min(max_w), d.control_height)
+        }
+        Widget::Chip { label, selected, icon } => {
+            let s = theme.text(Type::Label);
+            let lead = if *selected || icon.is_some() { CHECK_ROOM } else { 0.0 };
+            ((m.text_width(label, s.size, s.weight) + CHIP_PAD * 2.0 + lead).min(max_w), chip_height(theme))
+        }
+        Widget::Segment { labels, .. } => {
+            let s = theme.text(Type::Label);
+            let widest = labels.iter().map(|l| m.text_width(l, s.size, s.weight)).fold(0.0, f32::max);
+            ((widest + CHECK_ROOM + d.padding * 2.0).min(max_w), d.control_height - 8.0)
         }
         Widget::ListRow { detail, .. } => {
             let extra = if detail.is_some() { theme.text(Type::Caption).size * 1.2 } else { 0.0 };
@@ -220,6 +288,7 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
         | Widget::Surface { .. }
         | Widget::Scrim
         | Widget::TabBar
+        | Widget::SegmentBar
         | Widget::StatusBar
         | Widget::HintBar
         | Widget::Custom(_) => (0.0, 0.0),

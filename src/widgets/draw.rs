@@ -1,7 +1,7 @@
 //! How each widget looks, after Gizlet's launcher.
 
-use super::line_height;
-use crate::element::{Align, ButtonStyle, KeyFace, Trailing, Widget};
+use super::{badge_width, line_height, BADGE_H, BADGE_TEXT, CHECK_ROOM, DOT};
+use crate::element::{Align, Badge, ButtonStyle, KeyFace, Trailing, Widget};
 use crate::geom::Rect;
 use crate::icons::{self, Icon};
 use crate::paint::Painter;
@@ -80,13 +80,23 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
                 };
             }
         }
-        Widget::Icon { icon, size, role, color } => {
+        Widget::Icon { icon, size, role, color, badge } => {
             let col = disabled(p, color.unwrap_or(c.role(*role)), s);
             icon.draw(p, r.cx(), r.cy(), *size, col, background_hole(p));
+            if let Some(b) = badge {
+                corner_badge(p, b, Rect::new(r.cx() - size / 2.0, r.cy() - size / 2.0, *size, *size), s);
+            }
         }
-        Widget::Button { label, icon, style } => button(p, r, label, *icon, *style, s),
-        Widget::ListRow { label, detail, icon, trailing, accent } => {
-            list_row(p, r, label, detail.as_deref(), *icon, trailing, accent.map(|a| c.role(a)), cx)
+        Widget::Button { label, icon, style, badge } => button(p, r, label, *icon, *style, badge.as_ref(), s),
+        Widget::ListRow { label, detail, icon, trailing, accent, badge } => {
+            list_row(p, r, label, detail.as_deref(), *icon, trailing, accent.map(|a| c.role(a)), badge.as_ref(), cx)
+        }
+        Widget::Chip { label, selected, icon } => chip(p, r, label, *selected, *icon, s),
+        Widget::SegmentBar => {
+            p.outline(r.x, r.y, r.w, r.h, r.h / 2.0, 1.5, disabled(p, c.outline, s));
+        }
+        Widget::Segment { labels, index, selected } => {
+            segment(p, r, labels.get(*index).map_or("", |l| l.as_str()), *selected, s)
         }
         Widget::Section(label) => {
             let st = p.theme.text(Type::Label);
@@ -109,7 +119,7 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::Spinner => icons::spinner(p, r.cx(), r.cy(), r.w.min(r.h) * 0.4, 4.0, c.primary),
         Widget::Tile { title, subtitle, color, icon, badge } => {
-            tile(p, r, title, subtitle.as_deref(), *color, *icon, badge.as_deref(), s)
+            tile(p, r, title, subtitle.as_deref(), *color, *icon, badge.as_ref(), s)
         }
         Widget::TabBar => p.rect(r.x, r.y, r.w, r.h, r.h / 2.0, alpha(c.surface_variant, 0.7)),
         Widget::Tab { label, .. } => tab(p, r, label, cx.anim, s),
@@ -167,7 +177,15 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
     }
 }
 
-fn button(p: &mut Painter, r: Rect, label: &str, icon: Option<Icon>, style: ButtonStyle, s: &States) {
+fn button(
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    icon: Option<Icon>,
+    style: ButtonStyle,
+    badge: Option<&Badge>,
+    s: &States,
+) {
     let c = p.colors();
     let radius = r.h / 2.0;
     let (bg, fg) = match style {
@@ -190,15 +208,115 @@ fn button(p: &mut Painter, r: Rect, label: &str, icon: Option<Icon>, style: Butt
     }
     state_layer(p, r, radius, fg, s);
     let fg = disabled(p, fg, s);
+    let hole = bg.unwrap_or(background_hole(p));
+    if label.is_empty() {
+        // An icon button: the icon in the middle, a badge on its corner.
+        let size = 28.0;
+        if let Some(i) = icon {
+            i.draw(p, r.cx(), r.cy(), size, fg, hole);
+        }
+        if let Some(b) = badge {
+            corner_badge(p, b, Rect::new(r.cx() - size / 2.0, r.cy() - size / 2.0, size, size), s);
+        }
+        return;
+    }
+    // Icon, label and badge are one group, centred, so the padding before the
+    // label equals the padding after the badge.
     let st = p.theme.text(Type::Label);
     let iw = if icon.is_some() { st.size + 10.0 } else { 0.0 };
-    let label = p.fit(label, (r.w - r.h * 0.6 - iw).max(0.0), st.size, st.weight);
+    let bw = badge.map_or(0.0, |b| badge_width(p, b) + 8.0);
+    let label = p.fit(label, (r.w - p.theme.density.padding * 2.0 - iw - bw).max(0.0), st.size, st.weight);
     let lw = p.measure(&label, st.size, st.weight);
-    let x = r.cx() - (lw + iw) / 2.0;
+    let x = r.cx() - (iw + lw + bw) / 2.0;
     if let Some(i) = icon {
-        i.draw(p, x + st.size / 2.0, r.cy(), st.size * 1.1, fg, bg.unwrap_or(background_hole(p)));
+        i.draw(p, x + st.size / 2.0, r.cy(), st.size * 1.1, fg, hole);
     }
     p.text_mid(&label, x + iw, r.cy(), st.size, st.weight, fg);
+    if let Some(b) = badge {
+        inline_badge(p, b, x + iw + lw + 8.0, r.cy(), s);
+    }
+}
+
+/// A badge with its left edge at `x`, centred on `cy`.
+fn inline_badge(p: &mut Painter, b: &Badge, x: f32, cy: f32, s: &States) {
+    let c = p.colors();
+    let fill = disabled(p, c.error, s);
+    match b {
+        Badge::Dot => p.circle(x + DOT / 2.0, cy, DOT / 2.0, fill),
+        Badge::Text(t) => {
+            let w = badge_width(p, b);
+            p.rect(x, cy - BADGE_H / 2.0, w, BADGE_H, BADGE_H / 2.0, fill);
+            p.text_center(t, x + w / 2.0, cy, BADGE_TEXT, Weight::Bold, disabled(p, rgb(0xffffff), s));
+        }
+    }
+}
+
+/// A badge over the top right corner of an icon's box: its centre is 15% of
+/// the box in from that corner.
+fn corner_badge(p: &mut Painter, b: &Badge, icon: Rect, s: &States) {
+    let (cx, cy) = (icon.right() - icon.w * 0.15, icon.y + icon.h * 0.15);
+    let w = badge_width(p, b);
+    inline_badge(p, b, cx - w / 2.0, cy, s);
+}
+
+/// A leading check or icon and a label, centred as one group in `r`.
+#[allow(clippy::too_many_arguments)]
+fn check_and_label(
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    check: bool,
+    icon: Option<Icon>,
+    fg: Color,
+    hole: Color,
+    s: &States,
+) {
+    let c = p.colors();
+    let st = p.theme.text(Type::Label);
+    let lead = if check || icon.is_some() { CHECK_ROOM } else { 0.0 };
+    let label = p.fit(label, (r.w - lead - 20.0).max(0.0), st.size, st.weight);
+    let lw = p.measure(&label, st.size, st.weight);
+    let x = r.cx() - (lead + lw) / 2.0;
+    if check {
+        icons::check(p, x + 10.0, r.cy(), 20.0, disabled(p, c.primary, s));
+    } else if let Some(i) = icon {
+        i.draw(p, x + 10.0, r.cy(), 20.0, fg, hole);
+    }
+    p.text_mid(&label, x + lead, r.cy(), st.size, st.weight, fg);
+}
+
+/// A filter chip: outlined when off; tinted, checked and brighter when on.
+fn chip(p: &mut Painter, r: Rect, label: &str, selected: bool, icon: Option<Icon>, s: &States) {
+    let c = p.colors();
+    let radius = r.h / 2.0;
+    if s.focused {
+        p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
+    }
+    let hole = if selected {
+        p.rect(r.x, r.y, r.w, r.h, radius, disabled(p, alpha(c.primary, 0.22), s));
+        mix(background_hole(p), c.primary, 0.22)
+    } else {
+        p.outline(r.x, r.y, r.w, r.h, radius, 1.5, disabled(p, c.outline, s));
+        background_hole(p)
+    };
+    state_layer(p, r, radius, c.on_surface, s);
+    let fg = disabled(p, if selected { c.on_surface } else { c.on_surface_variant }, s);
+    check_and_label(p, r, label, selected, icon, fg, hole, s);
+}
+
+/// One segment of a segmented button: a pill inside the track.
+fn segment(p: &mut Painter, r: Rect, label: &str, selected: bool, s: &States) {
+    let c = p.colors();
+    let radius = r.h / 2.0;
+    if selected {
+        p.rect(r.x, r.y, r.w, r.h, radius, disabled(p, alpha(c.primary, 0.22), s));
+    }
+    if s.focused {
+        p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
+    }
+    state_layer(p, r, radius, c.on_surface, s);
+    let fg = disabled(p, if selected { c.on_surface } else { c.on_surface_variant }, s);
+    check_and_label(p, r, label, selected, None, fg, background_hole(p), s);
 }
 
 fn switch(p: &Painter, x: f32, cy: f32, t: f32, s: &States) {
@@ -232,6 +350,7 @@ fn list_row(
     icon: Option<Icon>,
     trailing: &Trailing,
     accent: Option<Color>,
+    badge: Option<&Badge>,
     cx: &DrawCx,
 ) {
     let c = p.colors();
@@ -265,7 +384,8 @@ fn list_row(
         Trailing::Slider(..) => (r.w * 0.42).min(340.0) + 90.0,
         Trailing::Value(v) | Trailing::Choice(v) => p.measure(v, body.size, Weight::Bold).min(r.w * 0.45) + 50.0,
     };
-    let label_w = (right - lx - tw).max(40.0);
+    let bw = badge.map_or(0.0, |b| badge_width(p, b) + if tw > 0.0 { 12.0 } else { 0.0 });
+    let label_w = (right - lx - tw - bw - if bw > 0.0 { 12.0 } else { 0.0 }).max(40.0);
     let (label_cy, detail_cy) = match detail {
         Some(_) => (cy - cap.size * 0.62, cy + body.size * 0.62),
         None => (cy, cy),
@@ -275,6 +395,12 @@ fn list_row(
     if let Some(dt) = detail {
         let dt = p.fit(dt, label_w, cap.size, cap.weight);
         p.text_mid(&dt, lx, detail_cy, cap.size, cap.weight, disabled(p, c.on_surface_variant, s));
+    }
+    if let Some(b) = badge {
+        // Left of the trailing control, 12 from it.
+        let w = badge_width(p, b);
+        let gap = if tw > 0.0 { 12.0 } else { 0.0 };
+        inline_badge(p, b, right - tw - gap - w, cy, s);
     }
     match trailing {
         Trailing::None => {}
@@ -317,7 +443,7 @@ fn tile(
     subtitle: Option<&str>,
     color: Color,
     icon: Option<Icon>,
-    badge: Option<&str>,
+    badge: Option<&Badge>,
     s: &States,
 ) {
     let c = p.colors();
@@ -338,12 +464,16 @@ fn tile(
     if let Some(i) = icon {
         i.draw(p, r.cx(), r.y + art_h / 2.0, art_h * 0.42, alpha(rgb(0xffffff), 0.92), color);
     }
-    if let Some(b) = badge {
-        let st = p.theme.text(Type::Caption);
-        let bw = p.measure(b, st.size, Weight::Bold) + 20.0;
-        let (bx, by) = (r.right() - bw - 10.0, r.y + 10.0);
-        p.rect(bx, by, bw, st.size + 12.0, (st.size + 12.0) / 2.0, alpha(rgb(0x000000), 0.45));
-        p.text_center(b, bx + bw / 2.0, by + (st.size + 12.0) / 2.0, st.size, Weight::Bold, rgb(0xffffff));
+    match badge {
+        Some(Badge::Text(b)) => {
+            let st = p.theme.text(Type::Caption);
+            let bw = p.measure(b, st.size, Weight::Bold) + 20.0;
+            let (bx, by) = (r.right() - bw - 10.0, r.y + 10.0);
+            p.rect(bx, by, bw, st.size + 12.0, (st.size + 12.0) / 2.0, alpha(rgb(0x000000), 0.45));
+            p.text_center(b, bx + bw / 2.0, by + (st.size + 12.0) / 2.0, st.size, Weight::Bold, rgb(0xffffff));
+        }
+        Some(Badge::Dot) => p.circle(r.right() - 16.0, r.y + 16.0, DOT / 2.0, disabled(p, c.error, s)),
+        None => {}
     }
     state_layer(p, r, radius, c.on_surface, &States { hovered: false, ..*s });
     let pad = 14.0;
