@@ -122,7 +122,7 @@ fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, 
                 let mut h: f32 = 0.0;
                 for (c, w) in el.children.iter().zip(&widths) {
                     let ch = match c.height {
-                        Size::Fixed(v) => v,
+                        Size::Fixed(v) => clamp_h(c, v),
                         _ => measure(c, *w, cx).1,
                     };
                     h = h.max(ch);
@@ -176,7 +176,7 @@ fn measure_child<M>(c: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32)
         _ => w,
     };
     let h = match c.height {
-        Size::Fixed(v) => v,
+        Size::Fixed(v) => clamp_h(c, v),
         _ => h,
     };
     (w, h)
@@ -239,7 +239,7 @@ fn grid_child_width<M>(c: &Element<M>, cell: f32) -> f32 {
 fn row_height<M>(row: &[Element<M>], cell: f32, cx: &mut LayoutCx) -> f32 {
     row.iter()
         .map(|c| match c.height {
-            Size::Fixed(h) => h,
+            Size::Fixed(h) => clamp_h(c, h),
             _ => measure(c, grid_child_width(c, cell), cx).1,
         })
         .fold(0.0, f32::max)
@@ -300,7 +300,7 @@ fn arrange<'a, M>(
                     };
                     let fill = matches!(c.height, Size::Fill(_)) && !el.scroll;
                     mains.push(match c.height {
-                        Size::Fixed(v) => v,
+                        Size::Fixed(v) => clamp_h(c, v),
                         _ if fill => 0.0,
                         _ => measure(c, w, cx).1,
                     });
@@ -345,7 +345,7 @@ fn arrange<'a, M>(
                 let main = mains[i];
                 let cross = if row {
                     match crosses[i] {
-                        Size::Fixed(v) => v,
+                        Size::Fixed(v) => clamp_h(c, v),
                         Size::Fill(_) => clamp_h(c, cross_avail),
                         Size::Fit => measure(c, main, cx).1.min(cross_avail.max(0.0)),
                     }
@@ -403,7 +403,7 @@ fn arrange<'a, M>(
                     Size::Fit => measure(c, inner.w, cx).0.min(inner.w),
                 };
                 let h = match c.height {
-                    Size::Fixed(v) => v,
+                    Size::Fixed(v) => clamp_h(c, v),
                     Size::Fill(_) => clamp_h(c, inner.h),
                     // A child taller than the stack is held to it; a scroller inside takes up the rest.
                     Size::Fit => measure(c, w, cx).1.min(inner.h),
@@ -437,8 +437,13 @@ impl<M> Layout<'_, M> {
     }
 
     /// Whether node `i` may take the focus or the pointer now.
+    /// A carousel's cards are reached only through the carousel: they take
+    /// neither the focus, the pointer nor typing themselves.
     pub fn reachable(&self, i: usize, range: &std::ops::Range<usize>) -> bool {
-        range.contains(&i) && self.nodes[self.nodes[i].layer].el.layer != Layer::Toast && !self.hidden_by_disabled(i)
+        range.contains(&i)
+            && self.nodes[self.nodes[i].layer].el.layer != Layer::Toast
+            && !self.hidden_by_disabled(i)
+            && !self.in_carousel(i)
     }
 
     fn hidden_by_disabled(&self, i: usize) -> bool {
@@ -767,5 +772,17 @@ pub(crate) mod tests {
         let l = lay(&el, 400.0, 600.0);
         assert_eq!(rect_of(&l, 1).h, 40.0);
         assert_eq!(rect_of(&l, 2).h, 200.0);
+    }
+
+    #[test]
+    fn fixed_heights_keep_their_limit_everywhere() {
+        let capped = || spacer().width(Size::Fixed(10.0)).height(Size::Fixed(200.0)).max_height(40.0);
+        for el in [column([capped()]), row([capped()]), stack([capped()])] {
+            let el: Element<()> = el.fill();
+            let l = lay(&el, 400.0, 600.0);
+            assert_eq!(rect_of(&l, 1).h, 40.0);
+        }
+        let el: Element<()> = column([column([capped()])]);
+        assert_eq!(rect_of(&lay(&el, 400.0, 600.0), 1).h, 40.0, "measured at its limit too");
     }
 }

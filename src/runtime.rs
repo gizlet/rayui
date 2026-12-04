@@ -2206,4 +2206,17 @@ mod tests {
         assert!(busy(&row(0)), "a spinner on the front card");
         assert!(!busy(&row(4)), "a spinner on a card out of sight");
     }
+
+    #[test]
+    fn typing_never_reaches_carousel_cards() {
+        let theme = Theme::default();
+        let cards =
+            (0..5u8).map(|i| column([text(format!("{i}"))]).on_press(Msg::Press(i)).on_text(|_| Msg::Back)).collect();
+        let el: Element<Msg> = column([carousel(0, cards, Msg::Tab)]).fill();
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        assert!(!rt.text_mode(&l));
+        let typed = Input { text: vec![crate::platform::input::TextInput::Char('a')], ..Input::default() };
+        assert!(rt.process(&l, &typed, &theme, 0.0).is_empty());
+    }
 }
