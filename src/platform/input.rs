@@ -409,9 +409,13 @@ impl Repeater {
 /// Reads the controls each frame.
 pub struct Controls {
     /// The controllers' A and B are swapped, as Gizlet OS's setting asks; the
-    /// hint bar then labels Activate with B. A mapping from a file decides A
-    /// and B itself, and is never swapped.
+    /// hint bar then labels Activate with B. A change applies from the next
+    /// read. A mapping from a file decides A and B itself, and is never
+    /// swapped.
     pub swap_ab: bool,
+    /// The swap the mapping was built with, and the mapping before it.
+    applied_swap: bool,
+    unswapped: InputConfig,
     input: device::Input,
     repeater: Repeater,
     gate: KeyGate,
@@ -436,16 +440,27 @@ impl Controls {
     /// The player's mapping, with A and B swapped on controllers when
     /// `swap_ab` and the mapping does not decide them itself.
     pub fn new(swap_ab: bool) -> Controls {
-        let mut config = InputConfig::load_mapping();
-        config.swap_ab(swap_ab);
-        let mut controls = Controls::with_config(config);
-        controls.swap_ab = swap_ab && !controls.input.config.from_file;
+        let mut controls = Controls::with_config(InputConfig::load_mapping());
+        controls.swap_ab = swap_ab && !controls.unswapped.from_file;
+        controls.sync_swap();
         controls
+    }
+
+    /// Rebuilds the mapping when [`Controls::swap_ab`] changed.
+    fn sync_swap(&mut self) {
+        if self.swap_ab != self.applied_swap {
+            self.applied_swap = self.swap_ab;
+            let mut config = self.unswapped.clone();
+            config.swap_ab(self.swap_ab);
+            self.input.config = config;
+        }
     }
 
     pub fn with_config(config: InputConfig) -> Controls {
         Controls {
             swap_ab: false,
+            applied_swap: false,
+            unswapped: config.clone(),
             input: device::Input::new(config),
             repeater: Repeater::default(),
             gate: KeyGate::default(),
@@ -502,6 +517,7 @@ impl Controls {
     /// `text_mode` changes count again only once released. `time` is in
     /// seconds, for rescanning the handheld's devices.
     pub fn read_raw(&mut self, time: f64, text_mode: bool) -> RawInput {
+        self.sync_swap();
         let mut input = RawInput::default();
         let frame = self.read_frame(time, text_mode, &mut input.text);
         input.pad = RawPad::of_mapped(&frame.pads);
@@ -669,6 +685,19 @@ mod tests {
         held.clear();
         held_of(&RawPad::of_mapped(&swapped.resolve(&raw)), STICK, &mut held);
         assert_eq!(held, [Held::Back]);
+    }
+
+    #[test]
+    fn changing_swap_ab_after_construction_swaps_the_controllers() {
+        let mut controls = Controls::with_config(InputConfig::default());
+        let east = device::position_index("east").unwrap();
+        assert!(controls.input.config.gamepad[device::Button::A as usize].contains(&east));
+        controls.swap_ab = true;
+        controls.sync_swap();
+        assert!(controls.input.config.gamepad[device::Button::B as usize].contains(&east));
+        controls.swap_ab = false;
+        controls.sync_swap();
+        assert!(controls.input.config.gamepad[device::Button::A as usize].contains(&east));
     }
 
     #[test]
