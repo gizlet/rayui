@@ -248,22 +248,23 @@ rayui = { git = <span class="s">"https://github.com/gizlet/rayui"</span>, tag = 
       });
     });
 
-    // The handheld's buttons are a controller: they reach the app as buttons,
-    // so A still presses keys on the on-screen keyboard instead of submitting.
+  </script>
+  <script type="importmap">{ "imports": { "gizlet-input": "https://gizlet.io/sdk/input/1.js" } }</script>
+  <script type="module">
+    // gizlet-input reads the keyboard and controllers inside the demo with
+    // Gizlet's default mapping and hands rayui the Gizlet buttons. The
+    // handheld's buttons are Gizlet buttons too (data-btn is the button's
+    // number), so A still presses keys on the on-screen keyboard instead of
+    // submitting.
+    import { guest } from 'gizlet-input';
+    var input = guest({ target: document.getElementById('demo') });
     document.querySelectorAll('[data-btn]').forEach(function (b) {
       var index = +b.dataset.btn;
-      var press = function (down) { if (Module._rayui_virtual_button) Module._rayui_virtual_button(index, down ? 1 : 0); };
-      var up = function () { if (b.classList.contains('down')) { b.classList.remove('down'); press(false); } };
-      b.addEventListener('pointerdown', function (e) { e.preventDefault(); b.classList.add('down'); press(true); });
+      var source = 'screen-' + index;
+      var up = function () { if (b.classList.contains('down')) { b.classList.remove('down'); input.release(source); } };
+      b.addEventListener('pointerdown', function (e) { e.preventDefault(); b.classList.add('down'); input.press(source, index); });
       b.addEventListener('pointerup', up); b.addEventListener('pointerleave', up); b.addEventListener('pointercancel', up);
     });
-
-    // While the demo has the keyboard, the arrows and space drive it instead of scrolling the page.
-    var active = true;
-    document.addEventListener('pointerdown', function (e) { active = !!e.target.closest('#demo'); });
-    window.addEventListener('keydown', function (e) {
-      if (active && [32, 37, 38, 39, 40, 8, 9].indexOf(e.keyCode) >= 0) e.preventDefault();
-    }, { capture: true });
   </script>
   <script src="gallery.js" async></script>
 </body>
