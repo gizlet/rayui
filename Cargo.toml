@@ -1,6 +1,6 @@
 [package]
 name = "rayui"
-version = "0.2.1"
+version = "0.3.0"
 description = "Gizlet-style declarative UI for Rust and raylib: gamepad-first, pointer-ready, one layout for every screen"
 edition = "2021"
 license = "MIT"
@@ -12,11 +12,12 @@ exclude = ["/web", "/docs/screenshots"]
 [features]
 # Gizlet OS: link Gizlet runtime 1's libraylib.so (DRM, OpenGL ES) instead of
 # letting raylib-sys build a desktop raylib, and read the handheld's controls
-# from evdev. See build.rs.
-gizlet-os = ["raylib-sys/nobuild"]
+# from evdev through gizlet-device-input. See build.rs.
+gizlet-os = ["raylib-sys/nobuild", "gizlet-device-input/evdev"]
 
 [dependencies]
 raylib-sys = "6.0"
+gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v1.0.0", features = ["raylib"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

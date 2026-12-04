@@ -16,10 +16,14 @@ command -v emcc >/dev/null || { echo "emcc is not on PATH; install emscripten" >
 # bindgen reads raylib.h for wasm: give it emscripten's headers, not the host's.
 sysroot=$(em-config CACHE)/sysroot
 export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--sysroot=$sysroot -isystem $sysroot/include"
-export EMCC_CFLAGS="-O3 -sUSE_GLFW=3 -sGL_ENABLE_GET_PROC_ADDRESS=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sEXPORTED_FUNCTIONS=_main,_rayui_virtual_button"
+export EMCC_CFLAGS="-O3 -sUSE_GLFW=3 -sGL_ENABLE_GET_PROC_ADDRESS=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576"
 
 cd "$root"
-cargo build --release --locked --target "$target" --example gallery
+# The controls come from gizlet-input on the page, through gizlet-device-input's emscripten library.
+input=$(cargo metadata --locked --format-version=1 --filter-platform "$target" | "${PYTHON:-python3}" -c \
+  'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gizlet-device-input"))')
+cargo rustc --release --locked --target "$target" --example gallery -- \
+  -C link-arg=--js-library -C "link-arg=$(dirname "$input")/web/src/emscripten.js"
 mkdir -p "$out"
 cp "target/$target/release/examples/gallery.js" "target/$target/release/examples/gallery.wasm" web/index.html "$out/"
 echo "Built $out"

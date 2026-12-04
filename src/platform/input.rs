@@ -1,18 +1,22 @@
 //! Controls, turned into what components understand.
 //!
-//! Each frame the physical state of every button is collected into a
-//! [`RawPad`] from the keyboard, raylib's gamepads and, on Gizlet OS, the
-//! handheld's own evdev devices. Components never see buttons: they get
-//! semantic [`Action`]s, with auto-repeat for held directions and the A/B swap
-//! applied to controller buttons (the keyboard's Enter and Escape keep their
-//! meaning), and [`Pointer`] events from the mouse, and later touch screens.
+//! [gizlet-device-input](https://github.com/gizlet/device-input) reads the
+//! keyboard, the controllers and, on Gizlet OS, the handheld's own devices,
+//! and decides which Gizlet button each key or controller button is, from the
+//! player's mapping (`GIZLET_INPUT_CONFIG`), the defaults and Gizlet OS's A/B
+//! setting. In a browser the gizlet.io player does the same and hands rayui
+//! the result. rayui never sees keys or controller buttons: it turns the
+//! Gizlet buttons into semantic [`Action`]s, with auto-repeat for held
+//! directions, and the mouse, and later touch screens, into [`Pointer`]
+//! events.
 //!
 //! Programs that map buttons themselves, such as a launcher or a button
 //! test, read the same state before it becomes actions with
 //! [`Controls::read_raw`].
 
 use crate::geom::Dir;
-use raylib_sys::{self as ffi, GamepadAxis as Axis, GamepadButton as G, KeyboardKey as K};
+use gizlet_device_input::{self as device, Frame, InputConfig, Mapped};
+use raylib_sys as ffi;
 
 /// What the user asked for, whatever they pressed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,21 +24,21 @@ pub enum Action {
     /// D-pad, left stick or arrow keys. On a focused slider or choice, left
     /// and right become [`Action::Adjust`].
     Move(Dir),
-    /// A (or B with A/B swapped), Enter, Space; a tap on a touch screen.
+    /// A; a tap on a touch screen.
     Activate,
-    /// B, Escape, Backspace.
+    /// B.
     Back,
     /// Change the focused value by this many steps.
     Adjust(f32),
-    /// L and R, Q and E: the previous (-1) or next (1) tab or page.
+    /// L1 and R1: the previous (-1) or next (1) tab or page.
     Page(i8),
-    /// X, I, Tab: the focused element's secondary action, such as starring it.
+    /// X: the focused element's secondary action, such as starring it.
     Secondary,
-    /// Y, U: a page-wide action, such as search or refresh.
+    /// Y: a page-wide action, such as search or refresh.
     Tertiary,
-    /// Start, `=`: the app's menu.
+    /// Start: the app's menu.
     Menu,
-    /// Select, `-`.
+    /// Select.
     Select,
 }
 
@@ -74,8 +78,9 @@ pub enum TextInput {
     Cancel,
 }
 
-/// A physical button. Face buttons are named by position, Nintendo style:
-/// A right, B bottom, X top, Y left.
+/// A button. The first sixteen are the Gizlet buttons; face buttons are
+/// named by position, Nintendo style: A right, B bottom, X top, Y left.
+/// Home, the volume keys and Power are the handheld's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Up,
@@ -123,6 +128,15 @@ impl Button {
         Button::VolumeDown,
         Button::Power,
     ];
+
+    /// The button for Gizlet button `index` (device-input's order).
+    fn of_gizlet(index: usize) -> Button {
+        match index {
+            0..=13 => Button::ALL[index],
+            14 => Button::L3,
+            _ => Button::R3,
+        }
+    }
 }
 
 pub const BUTTONS: usize = 20;
@@ -165,6 +179,35 @@ impl RawPad {
             self.name.clone_from(&other.name);
         }
     }
+
+    /// The Gizlet buttons `mapped` holds, its sticks as reported and its triggers.
+    fn of_mapped(mapped: &Mapped) -> RawPad {
+        let mut pad = RawPad::default();
+        pad.set_gizlet(&mapped.buttons);
+        let [(lx, ly), (rx, ry)] = mapped.raw;
+        pad.axes = [lx, ly, rx, ry, mapped.triggers[0], mapped.triggers[1]];
+        pad
+    }
+
+    fn set_gizlet(&mut self, buttons: &[bool; device::BUTTONS]) {
+        for (i, &down) in buttons.iter().enumerate() {
+            if down {
+                self.set(Button::of_gizlet(i));
+            }
+        }
+    }
+
+    fn set_extras(&mut self, extras: &[bool; 3]) {
+        for (e, b) in [
+            (device::VOLUME_UP, Button::VolumeUp),
+            (device::VOLUME_DOWN, Button::VolumeDown),
+            (device::POWER, Button::Power),
+        ] {
+            if extras[e] {
+                self.set(b);
+            }
+        }
+    }
 }
 
 /// One frame of input.
@@ -188,14 +231,15 @@ impl Input {
     }
 }
 
-/// The controls' physical state this frame, before it becomes actions.
+/// The controls' state this frame, before it becomes actions.
 #[derive(Clone, Debug, Default)]
 pub struct RawInput {
-    /// Controllers: the handheld's own devices on Gizlet OS, otherwise every
-    /// raylib gamepad, and the web page's virtual controller.
+    /// The Gizlet buttons the controllers hold, through the mapping: the
+    /// handheld's own devices on Gizlet OS, otherwise every gamepad. In a
+    /// browser, everything the player read.
     pub pad: RawPad,
-    /// The keyboard's equivalents of the buttons. In text mode only the arrows
-    /// count; the other keys type into `text`.
+    /// The Gizlet buttons the keyboard holds, through the mapping. In text
+    /// mode only the arrows count; the other keys type into `text`.
     pub keys: RawPad,
     /// Buttons the system already handles for every app, such as Gizlet OS's
     /// volume keys: to show, not to act on.
@@ -216,100 +260,6 @@ impl RawInput {
 const REPEAT_DELAY: f32 = 0.38;
 const REPEAT_EVERY: f32 = 0.075;
 const STICK: f32 = 0.55;
-
-/// Keyboard equivalents of the buttons.
-const KEYS: [(K, Button); 21] = [
-    (K::KEY_UP, Button::Up),
-    (K::KEY_DOWN, Button::Down),
-    (K::KEY_LEFT, Button::Left),
-    (K::KEY_RIGHT, Button::Right),
-    (K::KEY_ENTER, Button::A),
-    (K::KEY_SPACE, Button::A),
-    (K::KEY_K, Button::A),
-    (K::KEY_ESCAPE, Button::B),
-    (K::KEY_BACKSPACE, Button::B),
-    (K::KEY_J, Button::B),
-    (K::KEY_I, Button::X),
-    (K::KEY_TAB, Button::X),
-    (K::KEY_U, Button::Y),
-    (K::KEY_Q, Button::L1),
-    (K::KEY_E, Button::R1),
-    (K::KEY_ONE, Button::L2),
-    (K::KEY_THREE, Button::R2),
-    (K::KEY_EQUAL, Button::Start),
-    (K::KEY_MINUS, Button::Select),
-    (K::KEY_RIGHT_BRACKET, Button::VolumeUp),
-    (K::KEY_LEFT_BRACKET, Button::VolumeDown),
-];
-
-/// Keys that type while a text field takes the keyboard: all but the arrows,
-/// which keep moving the focus.
-fn text_key(k: K) -> bool {
-    !matches!(k, K::KEY_UP | K::KEY_DOWN | K::KEY_LEFT | K::KEY_RIGHT)
-}
-
-/// raylib's gamepad buttons; raylib names face buttons by position too.
-const PAD_BUTTONS: [(G, Button); 17] = [
-    (G::GAMEPAD_BUTTON_LEFT_FACE_UP, Button::Up),
-    (G::GAMEPAD_BUTTON_LEFT_FACE_DOWN, Button::Down),
-    (G::GAMEPAD_BUTTON_LEFT_FACE_LEFT, Button::Left),
-    (G::GAMEPAD_BUTTON_LEFT_FACE_RIGHT, Button::Right),
-    (G::GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, Button::A),
-    (G::GAMEPAD_BUTTON_RIGHT_FACE_DOWN, Button::B),
-    (G::GAMEPAD_BUTTON_RIGHT_FACE_UP, Button::X),
-    (G::GAMEPAD_BUTTON_RIGHT_FACE_LEFT, Button::Y),
-    (G::GAMEPAD_BUTTON_LEFT_TRIGGER_1, Button::L1),
-    (G::GAMEPAD_BUTTON_RIGHT_TRIGGER_1, Button::R1),
-    (G::GAMEPAD_BUTTON_LEFT_TRIGGER_2, Button::L2),
-    (G::GAMEPAD_BUTTON_RIGHT_TRIGGER_2, Button::R2),
-    (G::GAMEPAD_BUTTON_MIDDLE_LEFT, Button::Select),
-    (G::GAMEPAD_BUTTON_MIDDLE_RIGHT, Button::Start),
-    (G::GAMEPAD_BUTTON_MIDDLE, Button::Home),
-    (G::GAMEPAD_BUTTON_LEFT_THUMB, Button::L3),
-    (G::GAMEPAD_BUTTON_RIGHT_THUMB, Button::R3),
-];
-
-fn raylib_pads() -> Vec<(i32, String)> {
-    (0..4)
-        .filter(|&i| unsafe { ffi::IsGamepadAvailable(i) })
-        .map(|i| unsafe {
-            let p = ffi::GetGamepadName(i);
-            let name = if p.is_null() {
-                format!("Gamepad {}", i + 1)
-            } else {
-                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-            };
-            (i, name)
-        })
-        .collect()
-}
-
-fn raylib_pad(index: i32, name: String) -> RawPad {
-    let mut raw = RawPad { name: Some(name), ..RawPad::default() };
-    for (g, b) in PAD_BUTTONS {
-        if unsafe { ffi::IsGamepadButtonDown(index, g as i32) } {
-            raw.set(b);
-        }
-    }
-    let axes = [
-        Axis::GAMEPAD_AXIS_LEFT_X,
-        Axis::GAMEPAD_AXIS_LEFT_Y,
-        Axis::GAMEPAD_AXIS_RIGHT_X,
-        Axis::GAMEPAD_AXIS_RIGHT_Y,
-        Axis::GAMEPAD_AXIS_LEFT_TRIGGER,
-        Axis::GAMEPAD_AXIS_RIGHT_TRIGGER,
-    ];
-    for (slot, a) in raw.axes.iter_mut().zip(axes) {
-        let v = unsafe { ffi::GetGamepadAxisMovement(index, a as i32) };
-        // Triggers rest at -1 or 0 depending on the mapping; only the pressed half counts.
-        *slot = if matches!(a, Axis::GAMEPAD_AXIS_LEFT_TRIGGER | Axis::GAMEPAD_AXIS_RIGHT_TRIGGER) {
-            v.clamp(0.0, 1.0)
-        } else {
-            v
-        };
-    }
-    raw
-}
 
 /// A held control that maps to an action, before auto-repeat.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -359,17 +309,17 @@ impl Held {
     }
 }
 
-/// The controls held on `pad`, with A and B swapped when `swap_ab`.
-fn held_of(pad: &RawPad, swap_ab: bool, out: &mut Vec<Held>) {
+/// The controls held on `pad`. A stick moves the focus past `stick`, and
+/// never inside the player's dead zone.
+fn held_of(pad: &RawPad, stick: f32, out: &mut Vec<Held>) {
     let (lx, ly) = (pad.axes[0], pad.axes[1]);
-    let (a, b) = if swap_ab { (Button::B, Button::A) } else { (Button::A, Button::B) };
     let pairs = [
-        (Held::Move(Dir::Up), pad.down(Button::Up) || ly < -STICK),
-        (Held::Move(Dir::Down), pad.down(Button::Down) || ly > STICK),
-        (Held::Move(Dir::Left), pad.down(Button::Left) || lx < -STICK),
-        (Held::Move(Dir::Right), pad.down(Button::Right) || lx > STICK),
-        (Held::Activate, pad.down(a)),
-        (Held::Back, pad.down(b)),
+        (Held::Move(Dir::Up), pad.down(Button::Up) || ly < -stick),
+        (Held::Move(Dir::Down), pad.down(Button::Down) || ly > stick),
+        (Held::Move(Dir::Left), pad.down(Button::Left) || lx < -stick),
+        (Held::Move(Dir::Right), pad.down(Button::Right) || lx > stick),
+        (Held::Activate, pad.down(Button::A)),
+        (Held::Back, pad.down(Button::B)),
         (Held::Secondary, pad.down(Button::X)),
         (Held::Tertiary, pad.down(Button::Y)),
         (Held::Page(-1), pad.down(Button::L1)),
@@ -385,55 +335,28 @@ fn held_of(pad: &RawPad, swap_ab: bool, out: &mut Vec<Held>) {
 }
 
 /// Keys held when text mode starts or ends must be released before they act
-/// again: Escape that closes the on-screen keyboard must not also go back, and
-/// Enter that submits must not press the field under it.
+/// again: Escape that closes the on-screen keyboard must not also act, and
+/// Enter that submits must not press the field under it. Keys are bits, one
+/// for each of device-input's `KEYS`.
 #[derive(Default)]
 struct KeyGate {
     text_mode: bool,
-    blocked: Vec<i32>,
+    blocked: u128,
 }
 
 impl KeyGate {
     /// Call once a frame with the keys down now.
-    fn update(&mut self, text_mode: bool, down: &[i32]) {
+    fn update(&mut self, text_mode: bool, down: u128) {
         if text_mode != self.text_mode {
             self.text_mode = text_mode;
-            self.blocked = down.to_vec();
+            self.blocked = down;
         } else {
-            self.blocked.retain(|k| down.contains(k));
+            self.blocked &= down;
         }
     }
 
-    fn allows(&self, key: i32) -> bool {
-        !self.blocked.contains(&key)
-    }
-}
-
-/// Buttons held on a host's virtual controller, one bit per [`Button`] index.
-pub static VIRTUAL_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Buttons pressed since the last frame, so a tap released before the next
-/// frame still counts as held for one frame.
-static VIRTUAL_TAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The virtual buttons to treat as held this frame; clears the taps.
-fn virtual_buttons() -> u32 {
-    use std::sync::atomic::Ordering::Relaxed;
-    VIRTUAL_BUTTONS.load(Relaxed) | VIRTUAL_TAPS.swap(0, Relaxed)
-}
-
-/// Presses (`down` != 0) or releases a virtual controller button by its
-/// [`Button`] index. The web page calls it as `Module._rayui_virtual_button`.
-#[cfg_attr(target_os = "emscripten", no_mangle)]
-pub extern "C" fn rayui_virtual_button(index: u32, down: i32) {
-    if index as usize >= BUTTONS {
-        return;
-    }
-    let bit = 1 << index;
-    if down != 0 {
-        VIRTUAL_BUTTONS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-        VIRTUAL_TAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        VIRTUAL_BUTTONS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+    fn allows(&self, key: usize) -> bool {
+        self.blocked >> key & 1 == 0
     }
 }
 
@@ -485,50 +408,62 @@ impl Repeater {
 
 /// Reads the controls each frame.
 pub struct Controls {
-    /// A and B swapped on controllers, as Gizlet OS's setting asks (`GIZLET_SWAP_AB=1`).
+    /// The controllers' A and B are swapped, as Gizlet OS's setting asks; the
+    /// hint bar then labels Activate with B. A mapping from a file decides A
+    /// and B itself, and is never swapped.
     pub swap_ab: bool,
+    input: device::Input,
     repeater: Repeater,
     gate: KeyGate,
-    /// Buttons the handheld's devices pressed since the previous read.
+    /// Buttons pressed since the previous read.
     presses: RawPad,
+    controllers: Vec<String>,
     /// The mouse's last position in window points, which a change of scale
     /// (a zoom or a resize) does not move.
     mouse: Option<(f32, f32)>,
     mouse_down: bool,
-    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    evdev: super::evdev::Evdev,
 }
 
 impl Default for Controls {
+    /// The player's mapping from `GIZLET_INPUT_CONFIG`, or the defaults with
+    /// Gizlet OS's A/B setting (`GIZLET_SWAP_AB=1`).
     fn default() -> Controls {
         Controls::new(std::env::var("GIZLET_SWAP_AB").is_ok_and(|v| v == "1"))
     }
 }
 
 impl Controls {
+    /// The player's mapping, with A and B swapped on controllers when
+    /// `swap_ab` and the mapping does not decide them itself.
     pub fn new(swap_ab: bool) -> Controls {
+        let mut config = InputConfig::load_mapping();
+        config.swap_ab(swap_ab);
+        let mut controls = Controls::with_config(config);
+        controls.swap_ab = swap_ab && !controls.input.config.from_file;
+        controls
+    }
+
+    pub fn with_config(config: InputConfig) -> Controls {
         Controls {
-            swap_ab,
+            swap_ab: false,
+            input: device::Input::new(config),
             repeater: Repeater::default(),
             gate: KeyGate::default(),
             presses: RawPad::default(),
+            controllers: Vec::new(),
             mouse: None,
             mouse_down: false,
-            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-            evdev: Default::default(),
         }
     }
 
-    /// Names of the connected controllers.
+    /// The mapping in use.
+    pub fn config(&self) -> &InputConfig {
+        &self.input.config
+    }
+
+    /// Names of the connected controllers, as of the last read.
     pub fn gamepads(&self) -> Vec<String> {
-        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        {
-            let pads = self.evdev.pads();
-            if !pads.is_empty() {
-                return pads;
-            }
-        }
-        raylib_pads().into_iter().map(|(_, n)| n).collect()
+        self.controllers.clone()
     }
 
     /// Reads this frame's controls. While `text_mode` is on, the keyboard types
@@ -536,12 +471,13 @@ impl Controls {
     /// window points to logical units.
     pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, scale: f32) -> Input {
         let raw = self.read_raw(time, text_mode);
+        let stick = STICK.max(self.input.config.deadzone[0]);
         let mut input = Input { text: raw.text.clone(), ..Input::default() };
         let mut down = Vec::new();
-        held_of(&raw.pad, self.swap_ab, &mut down);
-        held_of(&raw.keys, false, &mut down);
+        held_of(&raw.pad, stick, &mut down);
+        held_of(&raw.keys, stick, &mut down);
         let mut pressed = Vec::new();
-        held_of(&self.presses, self.swap_ab, &mut pressed);
+        held_of(&self.presses, stick, &mut pressed);
         self.repeater.step(&pressed, &down, dt, &mut input.actions);
         input.busy = !down.is_empty() || !pressed.is_empty();
 
@@ -552,29 +488,47 @@ impl Controls {
         input
     }
 
-    /// Buttons the handheld's own controllers pressed since the previous
-    /// [`Controls::read_raw`], including ones released again before it, so a
-    /// quick tap between two frames is not lost. A and B are not swapped, and
-    /// the volume keys the system handles are left out. What is held now is
-    /// in [`RawInput::pad`]. Only Gizlet OS's evdev devices report presses.
+    /// Buttons pressed since the previous [`Controls::read_raw`], including
+    /// ones released again before it, so a quick tap between two frames is
+    /// not lost. The volume keys the system handles are left out. What is
+    /// held now is in [`RawInput::pad`].
     pub fn presses(&self) -> &RawPad {
         &self.presses
     }
 
-    /// Reads this frame's buttons, sticks and typing without turning them into
-    /// actions or applying the A/B swap. While `text_mode` is on, the keyboard
-    /// types instead of pressing buttons, except for the arrow keys. Keys held
-    /// when `text_mode` changes count again only once released. `time` is in
+    /// Reads this frame's Gizlet buttons, sticks and typing without turning
+    /// them into actions. While `text_mode` is on, the keyboard types instead
+    /// of pressing buttons, except for the arrow keys. Keys held when
+    /// `text_mode` changes count again only once released. `time` is in
     /// seconds, for rescanning the handheld's devices.
     pub fn read_raw(&mut self, time: f64, text_mode: bool) -> RawInput {
         let mut input = RawInput::default();
-        let down_now: Vec<i32> =
-            KEYS.iter().map(|(k, _)| *k as i32).filter(|&k| unsafe { ffi::IsKeyDown(k) }).collect();
-        self.gate.update(text_mode, &down_now);
+        let frame = self.read_frame(time, text_mode, &mut input.text);
+        input.pad = RawPad::of_mapped(&frame.pads);
+        input.pad.set_extras(&frame.extras.held);
+        if frame.guide {
+            input.pad.set(Button::Home);
+        }
+        input.pad.name = frame.controllers.first().cloned();
+        input.keys = RawPad::of_mapped(&frame.keys);
+        input.system.set_extras(&frame.extras.system);
+        self.presses = RawPad::default();
+        self.presses.set_gizlet(&frame.presses);
+        self.presses.set_extras(&frame.extras.presses);
+        self.controllers = frame.controllers;
+        input
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn read_frame(&mut self, time: f64, text_mode: bool, text: &mut Vec<TextInput>) -> Frame {
+        let down = device::raylib::keys();
+        self.gate.update(text_mode, down);
         let gate = &self.gate;
-        let key = |k: K| gate.allows(k as i32) && unsafe { ffi::IsKeyDown(k as i32) };
-        let key_pressed =
-            |k: K| gate.allows(k as i32) && unsafe { ffi::IsKeyPressed(k as i32) || ffi::IsKeyPressedRepeat(k as i32) };
+        let pressed = |name: &str| {
+            let Some(k) = device::key_index(name) else { return false };
+            let key = device::raylib::raylib_key(k) as i32;
+            gate.allows(k) && unsafe { ffi::IsKeyPressed(key) || ffi::IsKeyPressedRepeat(key) }
+        };
         if text_mode {
             loop {
                 let c = unsafe { ffi::GetCharPressed() };
@@ -582,55 +536,38 @@ impl Controls {
                     break;
                 }
                 if let Some(ch) = char::from_u32(c as u32) {
-                    input.text.push(TextInput::Char(ch));
+                    text.push(TextInput::Char(ch));
                 }
             }
-            if key_pressed(K::KEY_BACKSPACE) {
-                input.text.push(TextInput::Backspace);
+            if pressed("Backspace") {
+                text.push(TextInput::Backspace);
             }
-            if key_pressed(K::KEY_ENTER) {
-                input.text.push(TextInput::Submit);
+            if pressed("Enter") {
+                text.push(TextInput::Submit);
             }
-            if key_pressed(K::KEY_ESCAPE) {
-                input.text.push(TextInput::Cancel);
+            if pressed("Escape") {
+                text.push(TextInput::Cancel);
             }
         } else {
             // Drain typed characters so they don't arrive when a text field opens later.
             while unsafe { ffi::GetCharPressed() } != 0 {}
         }
+        let blocked = self.gate.blocked;
+        self.input.read_filtered(time, text_mode, |keys| *keys &= !blocked)
+    }
 
-        for (k, b) in KEYS {
-            if (!text_mode || !text_key(k)) && key(k) {
-                input.keys.set(b);
-            }
+    #[cfg(target_os = "emscripten")]
+    fn read_frame(&mut self, time: f64, text_mode: bool, text: &mut Vec<TextInput>) -> Frame {
+        let frame = self.input.read(time, text_mode);
+        for c in device::web::text() {
+            text.push(match c {
+                '\u{8}' => TextInput::Backspace,
+                '\n' => TextInput::Submit,
+                '\u{1b}' => TextInput::Cancel,
+                c => TextInput::Char(c),
+            });
         }
-
-        // The handheld's own devices replace raylib's view of the same gamepad.
-        self.presses = RawPad::default();
-        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        let own = {
-            self.evdev.poll_presses(time, &mut self.presses);
-            self.evdev.state(&mut input.pad, &mut input.system)
-        };
-        #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
-        let own = {
-            let _ = time;
-            false
-        };
-        if !own {
-            // Every connected controller counts, not only the first.
-            for (i, name) in raylib_pads() {
-                input.pad.merge(&raylib_pad(i, name));
-            }
-        }
-        // The web page's on-screen handheld is a controller too.
-        let virtual_buttons = virtual_buttons();
-        for b in Button::ALL {
-            if virtual_buttons & (1 << b as u32) != 0 {
-                input.pad.set(b);
-            }
-        }
-        input
+        frame
     }
 
     fn read_mouse(&mut self, scale: f32, out: &mut Vec<Pointer>) {
@@ -666,6 +603,11 @@ fn mouse_moved(last: Option<(f32, f32)>, now: (f32, f32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gizlet_device_input::{Pad, Raw};
+
+    fn key(name: &str) -> usize {
+        device::key_index(name).unwrap()
+    }
 
     #[test]
     fn only_the_mouse_moving_is_a_movement() {
@@ -675,39 +617,58 @@ mod tests {
     }
 
     #[test]
-    fn keys_type_in_text_mode_except_the_arrows() {
-        assert!(text_key(K::KEY_EQUAL));
-        assert!(text_key(K::KEY_ENTER));
-        for arrow in [K::KEY_UP, K::KEY_DOWN, K::KEY_LEFT, K::KEY_RIGHT] {
-            assert!(!text_key(arrow));
-        }
-    }
-
-    #[test]
     fn keys_held_across_text_mode_changes_wait_for_release() {
-        let (esc, enter) = (K::KEY_ESCAPE as i32, K::KEY_ENTER as i32);
+        let (esc, enter) = (key("Escape"), key("Enter"));
         let mut gate = KeyGate::default();
-        gate.update(true, &[]);
+        gate.update(true, 0);
         assert!(gate.allows(esc));
         // Escape closes the keyboard and is still down on the next frame.
-        gate.update(false, &[esc]);
+        gate.update(false, 1 << esc);
         assert!(!gate.allows(esc));
-        gate.update(false, &[esc]);
+        gate.update(false, 1 << esc);
         assert!(!gate.allows(esc), "still held");
-        gate.update(false, &[]);
+        gate.update(false, 0);
         assert!(gate.allows(esc), "released");
         // Enter that opened the keyboard does not type into it.
-        gate.update(true, &[enter]);
+        gate.update(true, 1 << enter);
         assert!(!gate.allows(enter));
     }
 
     #[test]
-    fn a_virtual_tap_between_frames_counts_once() {
-        rayui_virtual_button(Button::Down as u32, 1);
-        rayui_virtual_button(Button::Down as u32, 0);
-        let bit = 1 << Button::Down as u32;
-        assert_eq!(virtual_buttons() & bit, bit, "held for the next frame");
-        assert_eq!(virtual_buttons() & bit, 0, "and released after it");
+    fn gizlet_buttons_land_on_rayui_buttons() {
+        for (i, b) in device::Button::ALL.iter().enumerate() {
+            assert_eq!(format!("{:?}", Button::of_gizlet(i)), format!("{b:?}"));
+        }
+    }
+
+    #[test]
+    fn the_default_keys_follow_device_input() {
+        let config = InputConfig::default();
+        let mut raw = Raw::default();
+        for k in ["KeyK", "KeyO", "KeyP"] {
+            raw.set_key(k);
+        }
+        let pad = RawPad::of_mapped(&config.resolve(&raw));
+        assert!(pad.down(Button::A) && pad.down(Button::Select) && pad.down(Button::Start));
+        let mut esc = Raw::default();
+        esc.set_key("Escape");
+        esc.set_key("Tab");
+        assert_eq!(RawPad::of_mapped(&config.resolve(&esc)).buttons, [false; BUTTONS], "reserved keys press nothing");
+    }
+
+    #[test]
+    fn swapping_a_and_b_swaps_activate_and_back_on_controllers() {
+        let mut east = Pad::default();
+        east.buttons[device::position_index("east").unwrap()] = true;
+        let raw = Raw { keys: 0, pads: vec![east] };
+        let mut held = Vec::new();
+        held_of(&RawPad::of_mapped(&InputConfig::default().resolve(&raw)), STICK, &mut held);
+        assert_eq!(held, [Held::Activate]);
+        let mut swapped = InputConfig::default();
+        swapped.swap_ab(true);
+        held.clear();
+        held_of(&RawPad::of_mapped(&swapped.resolve(&raw)), STICK, &mut held);
+        assert_eq!(held, [Held::Back]);
     }
 
     #[test]
@@ -721,7 +682,6 @@ mod tests {
         }
         assert!(pad.down(Button::A));
         assert_eq!(pad.name.as_deref(), Some("one"));
-        // An idle stick on a later controller does not cancel an earlier one.
         let mut pad = RawPad::default();
         pad.merge_axis(1, 0.9);
         pad.merge_axis(1, 0.0);
@@ -729,15 +689,14 @@ mod tests {
     }
 
     #[test]
-    fn swapping_a_and_b_swaps_activate_and_back() {
-        let mut pad = RawPad::default();
-        pad.set(Button::A);
+    fn a_stick_inside_a_large_dead_zone_does_not_move() {
+        let pad = RawPad { axes: [0.0, 0.6, 0.0, 0.0, 0.0, 0.0], ..RawPad::default() };
         let mut held = Vec::new();
-        held_of(&pad, false, &mut held);
-        assert_eq!(held, [Held::Activate]);
+        held_of(&pad, STICK, &mut held);
+        assert_eq!(held, [Held::Move(Dir::Down)]);
         held.clear();
-        held_of(&pad, true, &mut held);
-        assert_eq!(held, [Held::Back]);
+        held_of(&pad, STICK.max(0.7), &mut held);
+        assert!(held.is_empty());
     }
 
     #[test]
@@ -750,7 +709,7 @@ mod tests {
         assert!(shown.down(Button::VolumeUp) && shown.down(Button::A));
         assert_eq!(shown.name.as_deref(), Some("pad"));
         let mut held = Vec::new();
-        held_of(&raw.pad, false, &mut held);
+        held_of(&raw.pad, STICK, &mut held);
         assert!(held.is_empty());
     }
 
@@ -771,14 +730,11 @@ mod tests {
     #[test]
     fn quick_taps_between_frames_each_act_once() {
         let mut r = Repeater::default();
-        // Two taps, each pressed and released between two frames.
         for _ in 0..2 {
             let mut out = Vec::new();
             r.step(&[Held::Activate], &[], 0.1, &mut out);
             assert_eq!(out, [Action::Activate]);
         }
-        // A press still held when the frame reads it acts once, and its
-        // repeats start from the press.
         let mut out = Vec::new();
         r.step(&[Held::Move(Dir::Right)], &[Held::Move(Dir::Right)], 0.1, &mut out);
         assert_eq!(out, [Action::Move(Dir::Right)]);
@@ -792,11 +748,9 @@ mod tests {
     #[test]
     fn moves_come_before_activation_whatever_reported_them() {
         let mut r = Repeater::default();
-        // A tapped on the handheld while the stick is pushed down.
         let mut out = Vec::new();
         r.step(&[Held::Activate], &[Held::Move(Dir::Down)], 0.016, &mut out);
         assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
-        // A held on a pad and Down on the keyboard.
         let mut r = Repeater::default();
         let mut out = Vec::new();
         r.step(&[], &[Held::Activate, Held::Move(Dir::Down)], 0.016, &mut out);

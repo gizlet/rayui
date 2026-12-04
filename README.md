@@ -2,7 +2,7 @@
 
 Gizlet-style user interfaces for Rust and [raylib](https://www.raylib.com/). Apps describe their screens declaratively, and rayui lays them out, moves the focus, draws them and turns the controls into messages. The same app runs on a Gizlet OS handheld, a desktop window and a browser.
 
-- **Gamepad first, pointer ready.** Components see semantic actions (`Move`, `Activate`, `Back`, `Adjust`, `Page`) and pointer events (`Down`, `Move`, `Up` with an id), never buttons. The A/B swap Gizlet OS asks for (`GIZLET_SWAP_AB=1`) is applied before anything sees a press. The mouse works today, and touch screens can be added later as more pointers.
+- **Gamepad first, pointer ready.** Components see semantic actions (`Move`, `Activate`, `Back`, `Adjust`, `Page`) and pointer events (`Down`, `Move`, `Up` with an id), never buttons. Which key or controller button is which Gizlet button comes from [gizlet-device-input](https://github.com/gizlet/device-input): the player's mapping from the Launcher (`GIZLET_INPUT_CONFIG`) or gizlet.io, the defaults, and the A/B swap Gizlet OS asks for (`GIZLET_SWAP_AB=1`). The mouse works today, and touch screens can be added later as more pointers.
 - **One layout for every screen.** Everything is laid out in logical units: the screen's short side is 720 units and its long side at least 960. A 640×480 handheld, a 1280×720 window, a portrait panel and a 4K monitor all get the same layout at their own scale.
 - **The launcher's look.** Colors, type, shapes, the focus ring and its pulse, the hint bar and the interface sounds come from Gizlet OS's launcher. The design tokens follow Material's: color roles, a type scale, shape and elevation levels, state layers, motion, and a `compact` (gamepad) and `comfortable` (touch) density.
 - **Quiet when still.** Once input stops and animations settle, rayui stops redrawing and only polls the controls. This matters on the software-rendered handhelds.
@@ -80,7 +80,7 @@ Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the c
 
 ### Raw controls
 
-Programs that map buttons themselves, such as a launcher or a button test, can call [`Controls::read_raw`](src/platform/input.rs) instead of `read`. It returns the controllers, the keyboard's equivalent buttons and typed text before the A/B swap or auto-repeat. Buttons the system already handles for every app, such as Gizlet OS's volume keys on `/dev/input/gizlet-volume-keys`, come apart in `RawInput::system`, so they can be shown without acting on them twice.
+Programs that map buttons themselves, such as a launcher or a button test, can call [`Controls::read_raw`](src/platform/input.rs) instead of `read`. It returns the Gizlet buttons the controllers and the keyboard hold, through the mapping, and typed text, before auto-repeat. Buttons the system already handles for every app, such as Gizlet OS's volume keys on `/dev/input/gizlet-volume-keys`, come apart in `RawInput::system`, so they can be shown without acting on them twice.
 
 ## How it works
 
@@ -105,7 +105,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
 | [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units with an optional zoom, text fitting and wrapping, clipping, vector icons and Gizlet Sans's Phosphor icons |
-| [`platform`](src/platform/mod.rs) | Controls (keyboard, raylib gamepads, evdev on Gizlet OS, the mouse), font atlases, interface sounds, the clock and battery |
+| [`platform`](src/platform/mod.rs) | Controls (Gizlet buttons from gizlet-device-input, the mouse), font atlases, interface sounds, the clock and battery |
 
 ## Running the gallery
 
@@ -113,7 +113,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 cargo run --example gallery
 ```
 
-Keys: arrows move, Enter or Space selects, Escape or Backspace goes back, Q and E switch tabs, Tab (or I) is X, U is Y and `=` is Start. A gamepad and the mouse work too.
+Keys are Gizlet's defaults: arrows or W A S D move, Space, Enter or K selects, Backspace or J goes back, Q and E switch tabs, I is X, U is Y, O is Select and P is Start. Escape, Tab and the modifier keys are left to the browser and the system. A gamepad and the mouse work too; in a browser the page reads them with gizlet.io's input module.
 
 The Tokens tab starts with regular and bold mixed-language text, a narrow wrapping sample, and a bilingual button, and ends with the vector icons and a row of Phosphor icons. To compare the faces on desktop, run the gallery with `GIZLET_FONT_DIR` set to a directory containing the Runtime font pair, then run it again with that variable unset; the Phosphor row needs the Runtime fonts.
 
@@ -121,7 +121,8 @@ The Tokens tab starts with regular and bold mixed-language text, a narrow wrappi
 | --- | --- |
 | `RAYUI_WINDOW=640x480` | Window size (`GIZLET_WINDOW` too); 1280x720 by default |
 | `GIZLET_FULLSCREEN=1` | Borderless full screen |
-| `GIZLET_SWAP_AB=1` | Swap A and B on controllers |
+| `GIZLET_SWAP_AB=1` | Swap A and B on controllers, unless `GIZLET_INPUT_CONFIG` gives a mapping |
+| `GIZLET_INPUT_CONFIG` | The player's key and controller mapping from a Launcher ([format](https://github.com/gizlet/device-input#the-configuration-file)) |
 | `GIZLET_LANG=zh-CN` | The shell's language |
 | `GIZLET_FONT_DIR` | Runtime font directory, set automatically by Gizlet OS |
 | `RAYUI_SCRIPT=down,a,shot:out.png,quit` | Scripted input: actions, `wait:N` frames, `shot:PATH` and `quit` |
