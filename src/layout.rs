@@ -80,6 +80,10 @@ fn clamp_w<M>(el: &Element<M>, w: f32) -> f32 {
     el.max_width.map_or(w, |m| w.min(m))
 }
 
+fn clamp_h<M>(el: &Element<M>, h: f32) -> f32 {
+    el.max_height.map_or(h, |m| h.min(m))
+}
+
 /// The size `el` wants when it may be at most `max_w` wide.
 pub fn measure<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
     let key = (el as *const Element<M> as usize, max_w.to_bits());
@@ -157,7 +161,7 @@ fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, 
         Size::Fixed(h) => h,
         _ => ch + el.padding.vertical(),
     };
-    (clamp_w(el, w), h)
+    (clamp_w(el, w), clamp_h(el, h))
 }
 
 fn measure_child<M>(c: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
@@ -295,11 +299,16 @@ fn arrange<'a, M>(
                 if weight > 0.0 {
                     for (c, m) in el.children.iter().zip(mains.iter_mut()) {
                         if let Size::Fill(f) = c.height {
-                            *m = free * f / weight;
+                            *m = clamp_h(c, free * f / weight);
                         }
                     }
                 }
-                (mains, crosses, weight)
+                // Fill children held to their maximum leave space for justify.
+                let held =
+                    el.children.iter().zip(&mains).all(|(c, m)| {
+                        !matches!(c.height, Size::Fill(_)) || c.max_height.is_some_and(|h| *m >= h - 1e-3)
+                    });
+                (mains, crosses, if held { 0.0 } else { weight })
             };
             let used: f32 = mains.iter().sum::<f32>() + gaps;
             let free = (main_avail - used).max(0.0);
@@ -323,7 +332,7 @@ fn arrange<'a, M>(
                 let cross = if row {
                     match crosses[i] {
                         Size::Fixed(v) => v,
-                        Size::Fill(_) => cross_avail,
+                        Size::Fill(_) => clamp_h(c, cross_avail),
                         Size::Fit => measure(c, main, cx).1.min(cross_avail.max(0.0)),
                     }
                 } else {
@@ -381,7 +390,7 @@ fn arrange<'a, M>(
                 };
                 let h = match c.height {
                     Size::Fixed(v) => v,
-                    Size::Fill(_) => inner.h,
+                    Size::Fill(_) => clamp_h(c, inner.h),
                     // A child taller than the stack is held to it; a scroller inside takes up the rest.
                     Size::Fit => measure(c, w, cx).1.min(inner.h),
                 };

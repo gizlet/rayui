@@ -1191,4 +1191,89 @@ mod tests {
         let r = l.nodes[l.index_of(rt.focus.unwrap()).unwrap()].rect;
         assert!(target > 0.0 && r.x - target >= 0.0 && r.right() - target <= 400.0, "{target} {r:?}");
     }
+
+    fn shelled(mut el: Element<Msg>) -> Element<Msg> {
+        apply_density(&mut el, &Theme::default());
+        el
+    }
+
+    fn menu_page(open: bool, items: u8) -> Element<Msg> {
+        let body = column((0..4).map(|i| button(format!("{i}")).on_press(Msg::Press(i))));
+        let m = open.then(|| {
+            (0..items)
+                .fold(crate::shell::menu("Rocket Snail"), |m, i| m.item(None, format!("item {i}"), Msg::Press(10 + i)))
+                .on_back(Msg::Back)
+                .into()
+        });
+        shelled(crate::shell::page("p").body(body).overlay(m).into())
+    }
+
+    #[test]
+    fn a_menu_focuses_its_first_item_sends_and_closes_back_to_its_opener() {
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let closed = menu_page(false, 3);
+        let l = lay(&closed, 960.0, 720.0);
+        rt.process(&l, &input(&[Action::Move(Dir::Down)]), &theme, 0.0);
+        let opener = rt.focus;
+        let open = menu_page(true, 3);
+        let l = lay(&open, 960.0, 720.0);
+        assert_eq!(rt.process(&l, &input(&[Action::Move(Dir::Down), Action::Activate]), &theme, 0.0), [Msg::Press(11)]);
+        assert_eq!(rt.process(&l, &input(&[Action::Back]), &theme, 0.0), [Msg::Back]);
+        assert_eq!(rt.process(&l, &click(20.0, 20.0), &theme, 0.0), [Msg::Back], "a click outside goes back");
+        let mut rt2 = Runtime::new();
+        rt2.validate_focus(&l, 0.0);
+        let first = l.index_of(rt2.focus.unwrap()).unwrap();
+        assert!(matches!(&l.nodes[first].el.widget, Widget::ListRow { label, .. } if label == "item 0"));
+        let l = lay(&closed, 960.0, 720.0);
+        rt.validate_focus(&l, 0.0);
+        assert_eq!(rt.focus, opener);
+    }
+
+    #[test]
+    fn a_long_menu_scrolls_inside_a_sheet_that_stays_on_screen() {
+        let el = menu_page(true, 30);
+        let l = lay(&el, 960.0, 720.0);
+        let d = Theme::default().density;
+        let sheet = l.nodes.iter().rev().find(|n| matches!(n.el.widget, Widget::Surface { .. })).unwrap().rect;
+        assert!(sheet.y >= d.top_bar - 0.5, "{sheet:?}");
+        assert!((sheet.bottom() - (720.0 - d.bottom_bar - 12.0)).abs() < 0.5, "{sheet:?}");
+        assert!(l.scrolls.values().any(|s| s.max_offset() > 0.0));
+        let title =
+            l.nodes.iter().find(|n| matches!(&n.el.widget, Widget::Text { text, .. } if text == "Rocket Snail"));
+        assert!(title.unwrap().rect.y >= sheet.y);
+    }
+
+    #[test]
+    fn a_picker_starts_on_its_choice_scrolled_into_view() {
+        let theme = Theme::default();
+        let options: Vec<String> = (0..20).map(|i| format!("option {i}")).collect();
+        let el = shelled(
+            crate::shell::page("p")
+                .overlay(Some(crate::shell::picker("Language", options, 15, Msg::Tab).on_back(Msg::Back).into()))
+                .into(),
+        );
+        let mut rt = Runtime::new();
+        let l = lay(&el, 960.0, 720.0);
+        rt.process(&l, &Input::default(), &theme, 0.0);
+        let i = l.index_of(rt.focus.unwrap()).unwrap();
+        assert!(matches!(&l.nodes[i].el.widget, Widget::ListRow { trailing: Trailing::Radio(true), .. }));
+        let scroller = l.nodes[i].scroller.unwrap();
+        assert!(rt.scroll[&l.nodes[scroller].id].target > 0.0);
+        assert_eq!(rt.process(&l, &input(&[Action::Activate]), &theme, 0.0), [Msg::Tab(15)]);
+    }
+
+    #[test]
+    fn a_column_holds_a_fill_child_to_its_maximum_and_centers_it() {
+        use crate::element::{Justify, Size};
+        let el: Element<Msg> =
+            column([spacer().fill_width().fill_height().max_height(100.0), spacer().height(Size::Fixed(20.0))])
+                .justify(Justify::Center)
+                .fill();
+        let l = lay(&el, 200.0, 400.0);
+        assert_eq!(l.nodes[1].rect.h, 100.0);
+        assert_eq!(l.nodes[1].rect.y, 140.0);
+        let tight = lay(&el, 200.0, 80.0);
+        assert_eq!(tight.nodes[1].rect.h, 60.0, "less room than the maximum: it takes what is left");
+    }
 }

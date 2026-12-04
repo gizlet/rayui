@@ -112,6 +112,8 @@ pub enum Trailing {
     /// A value cycled with left and right.
     Choice(String),
     Check(bool),
+    /// A radio circle: one of a group of exclusive choices.
+    Radio(bool),
     Spinner,
 }
 
@@ -294,6 +296,7 @@ pub struct Element<M> {
     pub(crate) width: Size,
     pub(crate) height: Size,
     pub(crate) max_width: Option<f32>,
+    pub(crate) max_height: Option<f32>,
     pub(crate) padding: Insets,
     pub(crate) gap: f32,
     pub(crate) align: Align,
@@ -319,6 +322,7 @@ impl<M> Element<M> {
             width: Size::Fit,
             height: Size::Fit,
             max_width: None,
+            max_height: None,
             padding: Insets::ZERO,
             gap: 0.0,
             align: Align::Start,
@@ -377,6 +381,12 @@ impl<M> Element<M> {
 
     pub fn max_width(mut self, w: f32) -> Self {
         self.max_width = Some(w);
+        self
+    }
+
+    /// At most this tall, also when it fills its parent's height.
+    pub fn max_height(mut self, h: f32) -> Self {
+        self.max_height = Some(h);
         self
     }
 

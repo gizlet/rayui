@@ -69,7 +69,7 @@ pub use raylib_sys as ffi;
 /// Everything an app's `view` and `update` usually need.
 pub mod prelude {
     pub use crate::app::{run, viewport, App, Cx};
-    pub use crate::element::{Align, ButtonStyle, Element, Justify, Size, Trailing};
+    pub use crate::element::{Align, Badge, ButtonStyle, Element, Justify, Size, Trailing};
     pub use crate::geom::{Dir, Insets, Rect};
     pub use crate::icons::Icon;
     pub use crate::keyboard::{Keyboard, KeyboardEvent, KeyboardMsg};
@@ -77,7 +77,7 @@ pub mod prelude {
     pub use crate::platform::fonts::Weight;
     pub use crate::platform::input::{Action, Pointer, TextInput};
     pub use crate::platform::sound::Sfx;
-    pub use crate::shell::{dialog, page, toast, Nav, Strings};
+    pub use crate::shell::{dialog, menu, page, picker, toast, Nav, Strings};
     pub use crate::theme::{alpha, hex, mix, rgb, ColorScheme, Density, DensityKind, Role, States, Theme, Type};
     pub use crate::widgets::*;
 }

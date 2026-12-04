@@ -357,11 +357,15 @@ fn list_row(
     let s = &cx.states;
     let d = p.theme.density;
     let radius = p.theme.shape.medium;
+    // The highlight is inset 7 on every side; at rest the focus ring around it
+    // reaches the row's edge, so scrollers and sheets do not clip it.
+    let block = r.grow(-7.0);
     if s.focused {
-        p.rect(r.x, r.y + 3.0, r.w, r.h - 6.0, radius, c.surface_variant);
-        p.focus_ring(r.x + 6.0, r.y + 9.0, r.w - 12.0, r.h - 18.0, 8.0, s.pop * 0.5 - 3.0);
+        p.rect(block.x, block.y, block.w, block.h, radius, c.surface_variant);
+        p.focus_ring(block.x, block.y, block.w, block.h, radius, s.pop);
     } else if s.hovered || s.pressed {
-        p.rect(r.x, r.y + 3.0, r.w, r.h - 6.0, radius, alpha(c.surface_variant, if s.pressed { 1.0 } else { 0.7 }));
+        let a = if s.pressed { 1.0 } else { 0.7 };
+        p.rect(block.x, block.y, block.w, block.h, radius, alpha(c.surface_variant, a));
     } else {
         p.rect(r.x + d.padding, r.bottom() - 1.0, r.w - d.padding * 2.0, 1.0, 0.0, alpha(c.outline, 0.6));
     }
@@ -379,7 +383,7 @@ fn list_row(
     // The trailing control's width, so the label stops short of it.
     let tw = match trailing {
         Trailing::None => 0.0,
-        Trailing::Chevron | Trailing::Check(_) | Trailing::Spinner => 40.0,
+        Trailing::Chevron | Trailing::Check(_) | Trailing::Radio(_) | Trailing::Spinner => 40.0,
         Trailing::Switch(_) => 76.0,
         Trailing::Slider(..) => (r.w * 0.42).min(340.0) + 90.0,
         Trailing::Value(v) | Trailing::Choice(v) => p.measure(v, body.size, Weight::Bold).min(r.w * 0.45) + 50.0,
@@ -429,6 +433,13 @@ fn list_row(
         Trailing::Check(on) => {
             if *on {
                 icons::check(p, right - 12.0, cy, 24.0, disabled(p, c.primary, s));
+            }
+        }
+        Trailing::Radio(on) => {
+            let col = if *on { c.primary } else { c.on_surface_variant };
+            p.ring(right - 12.0, cy, 9.5, 12.0, 0.0, 360.0, disabled(p, col, s));
+            if *on {
+                p.circle(right - 12.0, cy, 6.0, disabled(p, c.primary, s));
             }
         }
         Trailing::Spinner => icons::spinner(p, right - 12.0, cy, 11.0, 3.0, c.primary),

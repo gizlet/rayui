@@ -321,6 +321,11 @@ impl<M> Element<M> {
         self.trailing(Trailing::Check(on))
     }
 
+    /// A radio circle at the row's end: one of a group of exclusive choices.
+    pub fn radio(self, on: bool) -> Self {
+        self.trailing(Trailing::Radio(on))
+    }
+
     pub fn busy(self) -> Self {
         self.trailing(Trailing::Spinner)
     }
