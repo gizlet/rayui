@@ -710,4 +710,16 @@ pub(crate) mod tests {
         assert!(l.focusable().is_empty());
         assert!(l.hit(10.0, 10.0).is_none());
     }
+
+    #[test]
+    fn an_image_is_as_tall_as_its_aspect_whatever_the_file() {
+        let el: Element<()> = column([
+            image("missing.png"),
+            image(crate::images::ImageSource::bytes("x", b"not a png")).aspect(1.0).max_width(100.0),
+        ])
+        .fill();
+        let l = lay(&el, 320.0, 600.0);
+        assert_eq!((rect_of(&l, 1).w, rect_of(&l, 1).h), (320.0, 180.0));
+        assert_eq!((rect_of(&l, 2).w, rect_of(&l, 2).h), (100.0, 100.0));
+    }
 }

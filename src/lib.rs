@@ -54,6 +54,7 @@ pub mod element;
 pub mod focus;
 pub mod geom;
 pub mod icons;
+pub mod images;
 pub mod keyboard;
 pub mod layout;
 pub mod paint;
@@ -72,6 +73,7 @@ pub mod prelude {
     pub use crate::element::{Align, Badge, ButtonStyle, Element, Justify, Size, Trailing};
     pub use crate::geom::{Dir, Insets, Rect};
     pub use crate::icons::Icon;
+    pub use crate::images::{Fit, ImageSource};
     pub use crate::keyboard::{Keyboard, KeyboardEvent, KeyboardMsg};
     pub use crate::paint::Painter;
     pub use crate::platform::fonts::Weight;

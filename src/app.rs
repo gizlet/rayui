@@ -337,6 +337,7 @@ impl<A: App> Runner<A> {
         }
         let mut cx = Cx { now, strings: self.strings, quit: false, sounds: Vec::new() };
         let ticked = self.app.tick(&mut cx);
+        let pictures = self.painter.images.poll(now);
 
         let screen = Rect::new(0.0, 0.0, self.painter.w, self.painter.h);
         set_viewport(screen.w, screen.h);
@@ -376,7 +377,7 @@ impl<A: App> Runner<A> {
             self.quit = true;
         }
 
-        let busy = !input.is_empty() || changed || ticked || moving || themed || resized || shot.is_some();
+        let busy = !input.is_empty() || changed || ticked || moving || themed || resized || pictures || shot.is_some();
         if busy || self.script.as_ref().is_some_and(Script::running) {
             self.active_at = now;
         }
@@ -394,6 +395,7 @@ impl<A: App> Runner<A> {
             ffi::ClearBackground(theme.colors.background_bottom);
         }
         self.rt.draw(&mut self.painter, &l, &self.status, &hints, self.controls.swap_ab, now);
+        self.painter.images.end_frame();
         unsafe { ffi::EndDrawing() };
         if let Some(path) = shot {
             save_screen(&path);

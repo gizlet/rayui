@@ -123,6 +123,8 @@ pub struct Painter {
     pub h: f32,
     pub theme: Theme,
     pub fonts: Fonts,
+    /// Prepared pictures, by source and pixel size.
+    pub images: crate::images::Images,
     /// Seconds since start, for animations.
     pub time: f64,
     /// How strongly the focus pulses, 0–1: it settles once the user stops, so
@@ -161,6 +163,7 @@ impl Painter {
             h: SHORT_SIDE,
             theme,
             fonts,
+            images: crate::images::Images::default(),
             time: 0.0,
             pulse: 1.0,
             opacity: 1.0,

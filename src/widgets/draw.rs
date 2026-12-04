@@ -4,6 +4,7 @@ use super::{badge_width, line_height, BADGE_H, BADGE_TEXT, CHECK_ROOM, DOT};
 use crate::element::{Align, Badge, ButtonStyle, KeyFace, Trailing, Widget};
 use crate::geom::Rect;
 use crate::icons::{self, Icon};
+use crate::images::{Fit, ImageSource, Key, ALL_CORNERS, TOP_CORNERS};
 use crate::paint::Painter;
 use crate::platform::fonts::Weight;
 use crate::platform::status::Status;
@@ -118,8 +119,17 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             p.rect(r.x, r.cy() - h / 2.0, (r.w * value).max(h), h, h / 2.0, c.role(*role));
         }
         Widget::Spinner => icons::spinner(p, r.cx(), r.cy(), r.w.min(r.h) * 0.4, 4.0, c.primary),
-        Widget::Tile { title, subtitle, color, icon, badge } => {
-            tile(p, r, title, subtitle.as_deref(), *color, *icon, badge.as_ref(), s)
+        Widget::Tile { title, subtitle, color, icon, badge, image } => {
+            tile(p, r, title, subtitle.as_deref(), *color, *icon, badge.as_ref(), image.as_ref(), s)
+        }
+        Widget::Image { src, fit, radius, .. } => {
+            let radius = radius.unwrap_or(p.theme.shape.medium);
+            p.rect(r.x, r.y, r.w, r.h, radius, disabled(p, c.surface_variant, s));
+            let px = p.scale * p.dpi;
+            let key = Key::new(src, r.w, r.h, px, radius, ALL_CORNERS, *fit);
+            if let Some(tex) = p.images.get(&key) {
+                p.texture(tex, r.x, r.y, r.w, r.h, disabled(p, rgb(0xffffff), s));
+            }
         }
         Widget::TabBar => p.rect(r.x, r.y, r.w, r.h, r.h / 2.0, alpha(c.surface_variant, 0.7)),
         Widget::Tab { label, .. } => tab(p, r, label, cx.anim, s),
@@ -455,10 +465,23 @@ fn tile(
     color: Color,
     icon: Option<Icon>,
     badge: Option<&Badge>,
+    image: Option<&ImageSource>,
     s: &States,
 ) {
     let c = p.colors();
     let radius = p.theme.shape.large;
+    // The art takes whatever height the title and subtitle leave, so a tile
+    // given more than it asked for (a carousel card) gets a taller cover.
+    let text_h = line_height(&p.theme, Type::BodyStrong)
+        + if subtitle.is_some() { line_height(&p.theme, Type::Caption) } else { 0.0 }
+        + 24.0;
+    // The cover is prepared at the tile's resting size, so the focus pop
+    // only stretches it.
+    let cover = image.and_then(|src| {
+        let px = p.scale * p.dpi;
+        let key = Key::new(src, r.w, (r.h - text_h).max(1.0), px, radius, TOP_CORNERS, Fit::Cover);
+        p.images.get(&key)
+    });
     let grow = s.pop * 3.0 + if s.focused { 3.0 } else { 0.0 };
     let r = r.grow(grow);
     if s.focused {
@@ -466,14 +489,19 @@ fn tile(
     }
     p.shadow(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7);
     p.rect(r.x, r.y, r.w, r.h, radius, if s.hovered || s.focused { c.surface_variant } else { c.surface });
-    let art_h = r.w * 0.56;
-    p.rect(r.x, r.y, r.w, art_h, radius, disabled(p, color, s));
-    // Square off the art's lower corners where it meets the text.
-    p.rect(r.x, r.y + art_h - radius, r.w, radius, 0.0, disabled(p, color, s));
-    let glow = alpha(rgb(0xffffff), 0.12);
-    p.circle_gradient(r.x + r.w * 0.8, r.y + art_h * 0.1, art_h * 0.8, glow, alpha(rgb(0xffffff), 0.0));
-    if let Some(i) = icon {
-        i.draw(p, r.cx(), r.y + art_h / 2.0, art_h * 0.42, alpha(rgb(0xffffff), 0.92), color);
+    let art_h = (r.h - text_h).max(0.0);
+    if let Some(tex) = cover {
+        p.texture(tex, r.x, r.y, r.w, art_h, disabled(p, rgb(0xffffff), s));
+    } else {
+        p.rect(r.x, r.y, r.w, art_h, radius, disabled(p, color, s));
+        // Square off the art's lower corners where it meets the text.
+        p.rect(r.x, r.y + art_h - radius, r.w, radius, 0.0, disabled(p, color, s));
+        let glow = alpha(rgb(0xffffff), 0.12);
+        p.circle_gradient(r.x + r.w * 0.8, r.y + art_h * 0.1, art_h * 0.8, glow, alpha(rgb(0xffffff), 0.0));
+        if let Some(i) = icon {
+            let size = (art_h * 0.42).min(r.w * 0.24);
+            i.draw(p, r.cx(), r.y + art_h / 2.0, size, alpha(rgb(0xffffff), 0.92), color);
+        }
     }
     match badge {
         Some(Badge::Text(b)) => {

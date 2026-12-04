@@ -214,6 +214,15 @@ pub enum Widget {
         color: Color,
         icon: Option<Icon>,
         badge: Option<Badge>,
+        /// A cover in place of the color and icon, once it is loaded.
+        image: Option<crate::images::ImageSource>,
+    },
+    /// A picture as wide as it is given and `aspect` times less tall.
+    Image {
+        src: crate::images::ImageSource,
+        fit: crate::images::Fit,
+        aspect: f32,
+        radius: Option<f32>,
     },
     /// The track behind a row of tabs.
     TabBar,
@@ -675,9 +684,36 @@ impl<M> Element<M> {
         self
     }
 
+    /// A surface's or an image's corner radius.
     pub fn radius(mut self, r: f32) -> Self {
-        if let Widget::Surface { radius, .. } = &mut self.widget {
-            *radius = r;
+        match &mut self.widget {
+            Widget::Surface { radius, .. } => *radius = r,
+            Widget::Image { radius, .. } => *radius = Some(r),
+            _ => {}
+        }
+        self
+    }
+
+    /// How an image fills its box; [`Fit::Cover`](crate::images::Fit) by default.
+    pub fn fit(mut self, f: crate::images::Fit) -> Self {
+        if let Widget::Image { fit, .. } = &mut self.widget {
+            *fit = f;
+        }
+        self
+    }
+
+    /// An image's width over its height; 16/9 by default.
+    pub fn aspect(mut self, w_over_h: f32) -> Self {
+        if let Widget::Image { aspect, .. } = &mut self.widget {
+            *aspect = w_over_h.max(0.05);
+        }
+        self
+    }
+
+    /// A tile's cover picture, shown in place of its color and icon once loaded.
+    pub fn image(mut self, src: impl Into<crate::images::ImageSource>) -> Self {
+        if let Widget::Tile { image, .. } = &mut self.widget {
+            *image = Some(src.into());
         }
         self
     }

@@ -128,7 +128,8 @@ pub fn spinner<M>() -> Element<M> {
 
 /// A card with a colored art block, a title and an optional subtitle, as on the launcher's shelf.
 pub fn tile<M>(title: impl Into<String>, color: Color) -> Element<M> {
-    Element::new(Widget::Tile { title: title.into(), subtitle: None, color, icon: None, badge: None }).fill_width()
+    Element::new(Widget::Tile { title: title.into(), subtitle: None, color, icon: None, badge: None, image: None })
+        .fill_width()
 }
 
 /// Tabs; L and R or a click choose one. The page usually binds L and R with
@@ -147,6 +148,16 @@ pub fn tabs<M>(labels: Vec<String>, selected: usize, on_select: impl Fn(usize) -
     let mut el = Element::container(Container::Flex(Axis::Row), children);
     el.widget = Widget::TabBar;
     el.padding(Insets::all(4.0))
+}
+
+/// A picture, as wide as its parent gives it and as tall as its aspect
+/// (16/9 by default) makes that; see [`Element::fit`], [`Element::aspect`]
+/// and [`Element::radius`]. Its size never depends on the file, so nothing
+/// moves when it loads; until then, or if it cannot be read, a placeholder
+/// shows.
+pub fn image<M>(src: impl Into<crate::images::ImageSource>) -> Element<M> {
+    Element::new(Widget::Image { src: src.into(), fit: crate::images::Fit::Cover, aspect: 16.0 / 9.0, radius: None })
+        .fill_width()
 }
 
 /// A color sample with its name and value.
@@ -277,6 +288,7 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
         }
         Widget::Swatch { .. } => (max_w.min(240.0), 74.0 + line_height(theme, Type::BodyStrong) * 2.0),
         Widget::Divider => (max_w, 2.0),
+        Widget::Image { aspect, .. } => (max_w, max_w / aspect),
         Widget::Key { .. } => (d.control_height, d.control_height),
         Widget::Field { .. } => (max_w, d.control_height),
         Widget::Toast(t) => {
