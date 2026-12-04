@@ -678,15 +678,31 @@ impl Runtime {
                 (x - cx).abs() <= w / 2.0 && (y - r.cy()).abs() <= h / 2.0
             })
             .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        // The card clicked, by index: mid-turn, its distance from the front
+        // still counts from where the row is, not from the selected card.
+        let selected = st.selected;
         match hit {
-            Some((_, d)) if d.round() as i32 == 0 => {
-                let front = Some(self.acting(layout, i)).filter(|&k| k != i);
-                if let Some((m, _)) = front.and_then(|k| layout.nodes[k].el.on.press.as_ref()) {
-                    msgs.push(m.clone());
-                    self.sounds.push(Sfx::Confirm);
+            Some((k, d)) if k == selected => {
+                // The selected card opens once it is at the front; on its way there, nothing.
+                if d.abs() < 0.5 {
+                    let front = Some(self.acting(layout, i)).filter(|&c| c != i);
+                    if let Some((m, _)) = front.and_then(|c| layout.nodes[c].el.on.press.as_ref()) {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Confirm);
+                    }
                 }
             }
-            Some((_, d)) => self.turn(layout, i, d.round() as i32, now, msgs),
+            Some((k, _)) => {
+                let mut by = k as i32 - selected as i32;
+                if sh.wraps {
+                    let count = sh.n as i32;
+                    by = by.rem_euclid(count);
+                    if by > count / 2 {
+                        by -= count;
+                    }
+                }
+                self.turn(layout, i, by, now, msgs);
+            }
             None => {}
         }
     }
@@ -911,7 +927,19 @@ impl Runtime {
             moving |= s.offset != s.target;
         }
         let mut alive = std::collections::HashSet::new();
-        for n in &layout.nodes {
+        // Carousel cards not drawn now: their spinners and cursors do not count.
+        let mut undrawn: Vec<std::ops::Range<usize>> = Vec::new();
+        for i in 0..layout.nodes.len() {
+            let Some(sh) = shelf(layout, i) else { continue };
+            let pos = self.carousels.get(&layout.nodes[i].id).map_or(sh.selected as f32, |t| t.pos.value);
+            let shown = visible_cards(pos, sh.n, sh.wraps);
+            for (k, c) in children(layout, i).into_iter().enumerate() {
+                if !shown.iter().any(|v| v.0 == k) {
+                    undrawn.push(c..layout.nodes[c].end);
+                }
+            }
+        }
+        for (i, n) in layout.nodes.iter().enumerate() {
             if let Some(target) = anim_target(&n.el.widget) {
                 let v = self.anim.entry(n.id).or_insert(target);
                 *v = approach(*v, target, 18.0, dt, 0.01);
@@ -925,7 +953,8 @@ impl Runtime {
                 moving |= since < duration;
             }
             // Only visible spinners and cursors keep the screen redrawing.
-            moving |= live(&n.el.widget) && !n.rect.intersect(&n.clip).is_empty();
+            moving |=
+                live(&n.el.widget) && !n.rect.intersect(&n.clip).is_empty() && !undrawn.iter().any(|r| r.contains(&i));
         }
         self.seen.retain(|id, _| alive.contains(id));
         let mut shelves = std::collections::HashSet::new();
@@ -2140,5 +2169,41 @@ mod tests {
             .filter(|n| n.el.scroll)
             .skip(1)
             .all(|n| rt.scroll.get(&n.id).is_none_or(|s| s.target == 0.0)));
+    }
+
+    #[test]
+    fn a_click_during_a_turn_picks_the_card_clicked() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        assert_eq!(rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0), [Msg::Tab(1)]);
+        // The app took card 1; the row has not moved yet.
+        let el = shelf_page(1, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let c = carousel_node(&l);
+        let (r, sh) = (l.nodes[c].rect, shelf(&l, c).unwrap());
+        let at = |d: f32| r.cx() + sh.places.place(d)[0] * sh.card.0 * sh.s;
+        assert!(rt.process(&l, &click(at(1.0), r.cy()), &theme, 0.0).is_empty(), "card 1 is already chosen");
+        assert_eq!(rt.process(&l, &click(at(2.0), r.cy()), &theme, 0.0), [Msg::Tab(2)]);
+    }
+
+    #[test]
+    fn spinners_on_undrawn_carousel_cards_do_not_keep_the_screen_busy() {
+        let theme = Theme::default();
+        let row = |spinning: u8| -> Element<Msg> {
+            let cards = (0..8u8)
+                .map(|i| column(if i == spinning { vec![spinner()] } else { vec![] }).on_press(Msg::Press(i)))
+                .collect();
+            column([carousel(0, cards, Msg::Tab)]).fill()
+        };
+        let busy = |el: &Element<Msg>| {
+            let l = lay(el, 960.0, 720.0);
+            let mut rt = Runtime::new();
+            rt.step(&l, &theme, 0.0, 0.016);
+            rt.step(&l, &theme, 1.0, 0.016)
+        };
+        assert!(busy(&row(0)), "a spinner on the front card");
+        assert!(!busy(&row(4)), "a spinner on a card out of sight");
     }
 }

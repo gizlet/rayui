@@ -385,7 +385,7 @@ fn arrange<'a, M>(
                         Align::End => cell - w,
                     };
                     let x = inner.x + k as f32 * (cell + el.gap) + slack;
-                    place(i, c, Rect::new(x, inner.y + y - offset, w, h), cx, out);
+                    place(i, c, Rect::new(x, inner.y + y - offset, w, clamp_h(c, h)), cx, out);
                 }
                 y += h + el.gap;
                 rows += 1;
@@ -758,5 +758,14 @@ pub(crate) mod tests {
         assert!((crate::widgets::tile_art_height(&theme, r.h, true) - 112.0).abs() < 1e-3, "{r:?}");
         let tall = crate::widgets::tile_art_height(&theme, r.h + 80.0, true);
         assert!((tall - 192.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn grid_children_keep_their_height_limits() {
+        let el: Element<()> =
+            grid(2, vec![spacer().fill_height().max_height(40.0), spacer().height(Size::Fixed(200.0))]).fill();
+        let l = lay(&el, 400.0, 600.0);
+        assert_eq!(rect_of(&l, 1).h, 40.0);
+        assert_eq!(rect_of(&l, 2).h, 200.0);
     }
 }
