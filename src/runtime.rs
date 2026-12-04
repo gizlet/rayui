@@ -211,6 +211,20 @@ fn visible_cards(pos: f32, n: usize, wraps: bool) -> Vec<(usize, f32)> {
     out
 }
 
+/// What clips node `c` of the carousel card at `root`: its scrolling
+/// ancestors inside the card, in layout coordinates, as the layout clips
+/// them; None when nothing in the card does. The carousel's own clip is
+/// applied on screen, where the card is drawn turned.
+fn card_clip<M>(layout: &Layout<M>, root: usize, c: usize) -> Option<Rect> {
+    layout
+        .ancestry(c)
+        .skip(1)
+        .take_while(|&k| k >= root)
+        .filter(|&k| layout.nodes[k].el.scroll)
+        .map(|k| layout.nodes[k].rect)
+        .reduce(|a, b| a.intersect(&b))
+}
+
 fn ease_out_back(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0) - 1.0;
     let c1 = 1.70158;
@@ -420,6 +434,13 @@ impl Runtime {
             s.max = info.max_offset();
         }
         let mut focus = self.validate_focus(layout, now);
+        // Carousels follow the app once per batch: the turns in this input
+        // build on each other, not on the selection the layout was built with.
+        for i in 0..layout.nodes.len() {
+            if let Some(sh) = shelf(layout, i) {
+                self.turning(layout.nodes[i].id, &sh, now).follow(&sh);
+            }
+        }
         for &action in &input.actions {
             let was_pointer = self.mode == Some(InputMode::Pointer);
             self.mode = Some(InputMode::Pad);
@@ -584,7 +605,6 @@ impl Runtime {
         }
         let n = sh.n as i32;
         let st = self.turning(layout.nodes[i].id, &sh, now);
-        st.follow(&sh);
         let cur = st.selected as i32;
         let to = if sh.wraps { cur + by } else { (cur + by).clamp(0, n - 1) };
         let toward = by.signum() as f32;
@@ -627,7 +647,11 @@ impl Runtime {
         let r = node.rect;
         let unit = 0.98 * sh.card.0 * sh.s;
         if let Some(g) = drag.filter(|g| g.moved) {
-            let mut to = (st.pos.value - g.v / unit * 0.18).round();
+            // A pointer that rested before letting go flings nothing: the
+            // last move's speed fades out over 0.1 s.
+            let rest = (now - g.last_t).max(0.0) as f32;
+            let v = g.v * (1.0 - rest / 0.1).max(0.0);
+            let mut to = (st.pos.value - v / unit * 0.18).round();
             if !sh.wraps {
                 to = to.clamp(0.0, (sh.n - 1) as f32);
             }
@@ -1138,6 +1162,14 @@ impl Runtime {
             let tex = p.paint_target((node.id, slot), tw, th, origin, px, |p| {
                 for c in root..layout.nodes[root].end {
                     let n = &layout.nodes[c];
+                    // Scrollers inside the card clip their content, in the picture's coordinates.
+                    let clip = card_clip(layout, root, c);
+                    if clip.is_some_and(|cl| cl.intersect(&n.rect).is_empty()) {
+                        continue;
+                    }
+                    if let Some(cl) = clip {
+                        p.push_clip(cl.offset(origin.0, origin.1));
+                    }
                     // Disabled cards and their parts are drawn disabled.
                     let disabled = states.disabled
                         || layout.ancestry(c).take_while(|&k| k >= root).any(|k| layout.nodes[k].el.disabled);
@@ -1145,6 +1177,9 @@ impl Runtime {
                     let anim = self.anim.get(&n.id).copied().unwrap_or(0.0);
                     let cx = DrawCx { states: card_states, anim, status, hints, swap_ab };
                     draw(p, &n.el.widget, n.rect, &cx);
+                    if clip.is_some() {
+                        p.pop_clip();
+                    }
                 }
             });
             faces.push((tex, d));
@@ -1979,5 +2014,54 @@ mod tests {
         let msgs =
             rt.process(&l, &input(&[Action::Move(Dir::Right), Action::Activate, Action::Secondary]), &theme, 0.0);
         assert_eq!(msgs, [Msg::Tab(1), Msg::Press(1), Msg::Press(101)]);
+    }
+
+    #[test]
+    fn turns_in_one_batch_build_on_each_other() {
+        let theme = Theme::default();
+        let el = shelf_page(3, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        let msgs = rt.process(&l, &input(&[Action::Move(Dir::Left), Action::Move(Dir::Right)]), &theme, 0.0);
+        assert_eq!(msgs, [Msg::Tab(2), Msg::Tab(3)]);
+    }
+
+    #[test]
+    fn a_drag_held_still_before_letting_go_does_not_fling() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let r = l.nodes[carousel_node(&l)].rect;
+        let (x0, y) = (r.cx(), r.cy());
+        let at = |p: Pointer| Input { pointer: vec![p], ..Input::default() };
+        let release = |up: f64| {
+            let mut rt = Runtime::new();
+            rt.process(&l, &at(Pointer::Down { id: 0, x: x0, y }), &theme, 0.0);
+            rt.process(&l, &at(Pointer::Move { id: 0, x: x0 - 240.0, y }), &theme, 0.1);
+            rt.process(&l, &at(Pointer::Up { id: 0, x: x0 - 240.0, y }), &theme, up)
+        };
+        // 240 units is about one card; let go at once, the speed carries it on.
+        assert_eq!(release(0.1), [Msg::Tab(3)]);
+        assert_eq!(release(2.1), [Msg::Tab(1)], "after a rest it stops under the pointer");
+    }
+
+    #[test]
+    fn a_scroller_inside_a_card_clips_its_content() {
+        use crate::element::Size;
+        let card = column([
+            text("header"),
+            column((0..10).map(|i| text(format!("line {i}")))).scroll().height(Size::Fixed(60.0)).fill_width(),
+            text("footer"),
+        ])
+        .on_press(Msg::Press(0));
+        let el: Element<Msg> = column([carousel(0, vec![card], Msg::Tab)]).fill();
+        let l = lay(&el, 960.0, 720.0);
+        let root = carousel_node(&l) + 1;
+        let scroller = (root..l.nodes[root].end).find(|&k| l.nodes[k].el.scroll).unwrap();
+        assert_eq!(card_clip(&l, root, root + 1), None, "the header is not clipped");
+        assert_eq!(card_clip(&l, root, scroller), None, "nor the scroller itself");
+        assert_eq!(card_clip(&l, root, scroller + 1), Some(l.nodes[scroller].rect));
+        let last = l.nodes[scroller].end - 1;
+        assert!(l.nodes[last].rect.intersect(&l.nodes[scroller].rect).is_empty(), "the last line is out of view");
     }
 }
