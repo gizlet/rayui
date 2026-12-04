@@ -93,12 +93,24 @@
     pre .k { color: #ff9a3d; } pre .s { color: #3ddc97; } pre .c { color: var(--faint); } pre .f { color: var(--accent-hi); }
     .code { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 18px; padding-bottom: 64px; align-items: start; }
     .code h2 { font-size: 26px; letter-spacing: -.02em; margin: 0 0 10px; } .code p { color: var(--dim); line-height: 1.6; margin: 0 0 18px; }
+    .components { padding: 0 0 56px; scroll-margin-top: 16px; }
+    .components h2 { font-size: 30px; letter-spacing: -.02em; margin: 0 0 6px; }
+    .components > p { color: var(--dim); margin: 0 0 8px; font-size: 16px; }
+    .components h3 { font-size: 13px; font-weight: 600; color: var(--dim); letter-spacing: .04em; margin: 30px 0 12px; }
+    .comp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+    .comp { background: rgba(38,42,50,.75); border: 1px solid rgba(58,63,75,.7); border-radius: var(--radius); padding: 12px 12px 18px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .comp .pic { background: var(--bg); border-radius: 12px; min-height: 120px; display: grid; place-items: center; overflow: hidden; margin-bottom: 8px; }
+    .comp .pic img { display: block; max-width: 100%; height: auto; }
+    .comp b { font-size: 16px; }
+    .comp code { font: 12.5px/1.45 ui-monospace, "SF Mono", Menlo, monospace; color: var(--accent-hi); }
+    .comp span { font-size: 14px; line-height: 1.5; color: var(--dim); }
     footer { border-top: 1px solid rgba(58,63,75,.6); color: var(--faint); font-size: 13px; padding: 22px 0 40px; display: flex; gap: 18px; flex-wrap: wrap; }
     footer a { color: var(--dim); }
 
     @media (max-width: 1080px) {
       .hero { grid-template-columns: minmax(0, 1fr); gap: 36px; }
       .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .comp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .code { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 720px) {
@@ -106,6 +118,7 @@
       .side { display: none; } .device { padding: 16px; border-radius: 30px; }
       .device { --chrome: 56px; }
       .features { grid-template-columns: minmax(0, 1fr); }
+      .comp-grid { grid-template-columns: minmax(0, 1fr); }
       .seg button { padding: 8px 11px; }
     }
   </style>
@@ -114,8 +127,9 @@
   <div class="wrap">
     <header>
       <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-      <span class="brand">rayui</span><span class="ver">v0.1</span>
+      <span class="brand">rayui</span><span class="ver">v{{version}}</span>
       <nav>
+        <a href="#components">Components</a>
         <a href="https://github.com/gizlet/rayui#readme">Docs</a>
         <a href="https://gizlet.io/github.com/gizlet/rayui-gallery">Gizlet Store</a>
         <a class="gh" href="https://github.com/gizlet/rayui">GitHub</a>
@@ -173,6 +187,7 @@
           <span><kbd>Enter</kbd> select</span>
           <span><kbd>Esc</kbd> back</span>
           <span><kbd>Q</kbd><kbd>E</kbd> tabs</span>
+          <span><kbd>Tab</kbd> options</span>
           <span>or click, or plug in a gamepad</span>
         </div>
       </div>
@@ -185,13 +200,61 @@
       <div class="card"><div class="ic">❚❚</div><h3>Quiet when still</h3><p>Once input stops and animations settle, nothing is redrawn — it matters on software-rendered handhelds.</p></div>
     </section>
 
+    <section class="components" id="components">
+      <h2>Components</h2>
+      <p>Every component, drawn by rayui itself.</p>
+      <h3>Actions</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/buttons.webp" width="403" height="67" alt="Buttons" loading="lazy"></div><b>Buttons</b><code>button(label)</code><span>Filled, tonal, outlined, text and danger.</span></div>
+        <div class="comp"><div class="pic"><img src="components/icon-buttons.webp" width="203" height="67" alt="Icon buttons" loading="lazy"></div><b>Icon buttons</b><code>icon_button(icon)</code><span>A button with only an icon; its hint names what it does.</span></div>
+        <div class="comp"><div class="pic"><img src="components/segmented.webp" width="344" height="79" alt="Segmented buttons" loading="lazy"></div><b>Segmented buttons</b><code>segmented(labels, selected, on_select)</code><span>Two to five views of one part of a page.</span></div>
+      </div>
+      <h3>Communication</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/badges.webp" width="372" height="123" alt="Badges" loading="lazy"></div><b>Badges</b><code>.badge(text) · .dot()</code><span>A count, or something new, on icons, buttons, list rows and tiles.</span></div>
+        <div class="comp"><div class="pic"><img src="components/progress.webp" width="308" height="70" alt="Progress" loading="lazy"></div><b>Progress</b><code>progress(value) · spinner()</code><span>How far along something is, or that it is still going.</span></div>
+        <div class="comp"><div class="pic"><img src="components/toast.webp" width="320" height="240" alt="Toasts" loading="lazy"></div><b>Toasts</b><code>toast(message, id)</code><span>A short message that fades after a few seconds.</span></div>
+      </div>
+      <h3>Containment</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/tiles.webp" width="547" height="217" alt="Tiles" loading="lazy"></div><b>Tiles</b><code>tile(title, color)</code><span>A card with a cover, a title and a line below, as on a launcher&#x27;s shelf.</span></div>
+        <div class="comp"><div class="pic"><img src="components/carousel.webp" width="320" height="240" alt="Carousel" loading="lazy"></div><b>Carousel</b><code>carousel(selected, cards, on_select)</code><span>A shelf of cards turning in 3D; left and right browse it.</span></div>
+        <div class="comp"><div class="pic"><img src="components/dialog.webp" width="320" height="240" alt="Dialogs" loading="lazy"></div><b>Dialogs</b><code>dialog(title, body)</code><span>A question that keeps the focus until it is answered.</span></div>
+        <div class="comp"><div class="pic"><img src="components/menu.webp" width="320" height="240" alt="Menus" loading="lazy"></div><b>Menus</b><code>menu(title)</code><span>Actions for one thing, in a sheet above the hint bar.</span></div>
+        <div class="comp"><div class="pic"><img src="components/lists.webp" width="412" height="248" alt="Lists" loading="lazy"></div><b>Lists</b><code>list_row(label)</code><span>Rows with a switch, slider, value, check or radio at the end.</span></div>
+        <div class="comp"><div class="pic"><img src="components/divider.webp" width="268" height="77" alt="Divider" loading="lazy"></div><b>Divider</b><code>divider()</code><span>A line between groups.</span></div>
+        <div class="comp"><div class="pic"><img src="components/images.webp" width="410" height="148" alt="Images" loading="lazy"></div><b>Images</b><code>image(src)</code><span>PNGs prepared off the main thread at the screen&#x27;s pixels: cropped, fitted or stretched.</span></div>
+      </div>
+      <h3>Navigation</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/page.webp" width="320" height="240" alt="Pages and tabs" loading="lazy"></div><b>Pages and tabs</b><code>page(title)</code><span>Title, clock and battery, tabs on L and R, and the hint bar.</span></div>
+      </div>
+      <h3>Selection</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/checkboxes.webp" width="383" height="182" alt="Checkboxes" loading="lazy"></div><b>Checkboxes</b><code>.checked(on)</code><span>Any number of choices in a list.</span></div>
+        <div class="comp"><div class="pic"><img src="components/picker.webp" width="320" height="240" alt="Pickers and radio rows" loading="lazy"></div><b>Pickers and radio rows</b><code>picker(title, options, selected, on_pick) · .radio(on)</code><span>One of many options, each with a radio circle.</span></div>
+        <div class="comp"><div class="pic"><img src="components/chips.webp" width="393" height="57" alt="Chips" loading="lazy"></div><b>Chips</b><code>chip(label, selected)</code><span>Filters that can be combined.</span></div>
+        <div class="comp"><div class="pic"><img src="components/switches.webp" width="186" height="51" alt="Switch" loading="lazy"></div><b>Switch</b><code>switch(on)</code><span>On or off; A toggles it.</span></div>
+        <div class="comp"><div class="pic"><img src="components/sliders.webp" width="263" height="43" alt="Slider" loading="lazy"></div><b>Slider</b><code>slider(value)</code><span>A value from 0 to 1; left and right step it.</span></div>
+      </div>
+      <h3>Text input</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/fields.webp" width="335" height="163" alt="Text fields" loading="lazy"></div><b>Text fields</b><code>field(text, placeholder)</code><span>A text box; A opens the on-screen keyboard.</span></div>
+      </div>
+      <h3>Handheld</h3>
+      <div class="comp-grid">
+        <div class="comp"><div class="pic"><img src="components/keyboard.webp" width="320" height="240" alt="On-screen keyboard" loading="lazy"></div><b>On-screen keyboard</b><code>Keyboard::new(title, text)</code><span>Typing with the D-pad and A, for names and passwords.</span></div>
+        <div class="comp"><div class="pic"><img src="components/swatches.webp" width="455" height="113" alt="Swatches" loading="lazy"></div><b>Swatches</b><code>swatch(color, label, detail)</code><span>A color with its name and value.</span></div>
+      </div>
+    </section>
+
     <section class="code">
       <div>
         <h2>A whole app in one screen of code</h2>
         <p>Your state, a <code>view</code> that turns it into elements, and an <code>update</code> for the messages they send. The hint bar, focus ring, sounds and A/B swap come for free.</p>
         <pre><span class="c"># Cargo.toml</span>
 [dependencies]
-rayui = { git = <span class="s">"https://github.com/gizlet/rayui"</span>, tag = <span class="s">"v0.1.0"</span> }</pre>
+rayui = { git = <span class="s">"https://github.com/gizlet/rayui"</span>, tag = <span class="s">"v{{version}}"</span> }</pre>
       </div>
 <pre><span class="k">impl</span> App <span class="k">for</span> Counter {
     <span class="k">type</span> Msg = Msg;

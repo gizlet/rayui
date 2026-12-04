@@ -10,7 +10,7 @@ use crate::element::{Align, Element, Justify, Size, Widget};
 use crate::geom::Insets;
 use crate::icons::Icon;
 use crate::theme::{Role, Type};
-use crate::widgets::{button, column, row, spacer, stack, tabs, text};
+use crate::widgets::{button, column, list_row, row, spacer, stack, tabs, text};
 use std::hash::Hash;
 use std::rc::Rc;
 
@@ -61,6 +61,8 @@ pub struct Strings {
     pub space: &'static str,
     pub done: &'static str,
     pub delete: &'static str,
+    /// Left and right on a carousel.
+    pub browse: &'static str,
 }
 
 impl Strings {
@@ -74,6 +76,7 @@ impl Strings {
         space: "Space",
         done: "Done",
         delete: "Delete",
+        browse: "Browse",
     };
 
     pub const ZH: Strings = Strings {
@@ -86,6 +89,7 @@ impl Strings {
         space: "空格",
         done: "完成",
         delete: "删除",
+        browse: "浏览",
     };
 
     /// For a language tag such as `zh-CN` or `en`.
@@ -266,6 +270,11 @@ pub enum ShellPart {
     /// An on-screen keyboard's keys and field: as tall as the density's
     /// controls, or less when the screen is too short for the sheet.
     KeyboardControl,
+    /// Where a menu's or picker's sheet may go: above the hint bar, below the
+    /// top bar, inside the margins.
+    SheetArea,
+    /// A sheet's title: as far in as its rows' text.
+    SheetTitle,
 }
 
 impl ShellPart {
@@ -283,6 +292,15 @@ impl ShellPart {
             ShellPart::ToastArea => {
                 el.padding = Insets { top: 0.0, right: 0.0, bottom: d.bottom_bar + 18.0, left: 0.0 }
             }
+            ShellPart::SheetArea => {
+                el.padding = Insets {
+                    top: d.top_bar + d.margin * 2.0 - 12.0,
+                    right: d.margin,
+                    bottom: d.bottom_bar + 12.0,
+                    left: d.margin,
+                }
+            }
+            ShellPart::SheetTitle => el.padding = Insets { top: 0.0, right: d.padding, bottom: 6.0, left: d.padding },
             ShellPart::KeyboardControl => {
                 el.height = Size::Fixed(crate::keyboard::control_height(theme, crate::app::viewport().1))
             }
@@ -377,6 +395,129 @@ impl<M: Clone + 'static> From<Dialog<M>> for Element<M> {
             root = root.on_back(b);
         }
         root
+    }
+}
+
+/// A sheet rising above the hint bar with a title and rows that scroll in
+/// it: what menus and pickers are made of.
+fn sheet<M: Clone + 'static>(kind: &str, title: String, rows: Vec<Element<M>>, on_back: Option<M>) -> Element<M> {
+    let key = (kind.to_string(), title.clone());
+    let mut inner = column::<M>([]).fill_width();
+    if !title.is_empty() {
+        // The title lines up with the rows' text, which starts a row's padding in.
+        inner =
+            inner.child(row([text(title).style(Type::Title).fill_width()]).fill_width().shell(ShellPart::SheetTitle));
+    }
+    inner = inner.child(column(rows).fill_width().scroll().fill_height());
+    let mut sheet = column([inner.fill()]).fill_width().max_width(640.0).padding(Insets::xy(12.0, 18.0));
+    sheet.widget = Widget::Surface { color: None, role: Role::Surface, radius: 28.0, elevation: 3, border: false };
+    let mut scrim = Element::new(Widget::Scrim).fill();
+    scrim.on.tap = on_back.clone();
+    let area = stack([sheet]).fill().align(Align::Center).justify(Justify::End).shell(ShellPart::SheetArea);
+    let mut root = stack([scrim, area]).fill().modal().appear().key(key);
+    // A sheet opens on its autofocus row, the menu's first action or the
+    // picker's option, never where an earlier sheet left the focus.
+    root.focus_scope = false;
+    if let Some(b) = on_back {
+        root = root.on_back(b);
+    }
+    root
+}
+
+/// A menu: actions for something, in a sheet above the hint bar. Build it,
+/// then pass it to [`Page::overlay`] with `.into()`; close it in `update`.
+pub struct Menu<M> {
+    title: String,
+    items: Vec<Element<M>>,
+    on_back: Option<M>,
+}
+
+/// A menu titled `title`, such as the name of what it acts on.
+pub fn menu<M>(title: impl Into<String>) -> Menu<M> {
+    Menu { title: title.into(), items: Vec::new(), on_back: None }
+}
+
+impl<M: Clone + 'static> Menu<M> {
+    /// An action; the first takes the focus.
+    pub fn item(self, icon: impl Into<Option<Icon>>, label: impl Into<String>, msg: M) -> Self {
+        self.push(icon.into(), label.into(), msg, false)
+    }
+
+    /// A destructive action, in the error color.
+    pub fn danger(self, icon: impl Into<Option<Icon>>, label: impl Into<String>, msg: M) -> Self {
+        self.push(icon.into(), label.into(), msg, true)
+    }
+
+    fn push(mut self, icon: Option<Icon>, label: String, msg: M, danger: bool) -> Self {
+        let mut row = list_row(label).on_press(msg);
+        if let Some(i) = icon {
+            row = row.icon(i);
+        }
+        if danger {
+            row = row.role(Role::Error);
+        }
+        if self.items.is_empty() {
+            row = row.autofocus();
+        }
+        self.items.push(row);
+        self
+    }
+
+    /// B, or a click outside: closes the menu.
+    pub fn on_back(mut self, msg: M) -> Self {
+        self.on_back = Some(msg);
+        self
+    }
+}
+
+impl<M: Clone + 'static> From<Menu<M>> for Element<M> {
+    fn from(m: Menu<M>) -> Element<M> {
+        sheet("menu", m.title, m.items, m.on_back)
+    }
+}
+
+/// A picker: one of many options, each a row with a radio circle, in the
+/// menu's sheet. Build it, then pass it to [`Page::overlay`] with `.into()`.
+pub struct Picker<M> {
+    title: String,
+    rows: Vec<Element<M>>,
+    on_back: Option<M>,
+}
+
+/// A picker titled `title` over `options`, `selected` checked and focused;
+/// A or a click sends `on_pick` with an option's index.
+pub fn picker<M: Clone + 'static>(
+    title: impl Into<String>,
+    options: Vec<String>,
+    selected: usize,
+    on_pick: impl Fn(usize) -> M + 'static,
+) -> Picker<M> {
+    let rows = options
+        .into_iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let row = list_row(o).radio(i == selected).on_press(on_pick(i));
+            if i == selected {
+                row.autofocus()
+            } else {
+                row
+            }
+        })
+        .collect();
+    Picker { title: title.into(), rows, on_back: None }
+}
+
+impl<M: Clone + 'static> Picker<M> {
+    /// B, or a click outside: closes the picker and keeps the value.
+    pub fn on_back(mut self, msg: M) -> Self {
+        self.on_back = Some(msg);
+        self
+    }
+}
+
+impl<M: Clone + 'static> From<Picker<M>> for Element<M> {
+    fn from(p: Picker<M>) -> Element<M> {
+        sheet("picker", p.title, p.rows, p.on_back)
     }
 }
 

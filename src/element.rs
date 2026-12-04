@@ -112,7 +112,17 @@ pub enum Trailing {
     /// A value cycled with left and right.
     Choice(String),
     Check(bool),
+    /// A radio circle: one of a group of exclusive choices.
+    Radio(bool),
     Spinner,
+}
+
+/// A mark on an icon, button, list row or tile: a count or short word, or a
+/// dot for something new.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Badge {
+    Dot,
+    Text(String),
 }
 
 /// The face of an on-screen keyboard key.
@@ -155,11 +165,14 @@ pub enum Widget {
         size: f32,
         role: Role,
         color: Option<Color>,
+        badge: Option<Badge>,
     },
+    /// A button; with an empty label, a round icon button.
     Button {
         label: String,
         icon: Option<Icon>,
         style: ButtonStyle,
+        badge: Option<Badge>,
     },
     ListRow {
         label: String,
@@ -167,6 +180,22 @@ pub enum Widget {
         icon: Option<Icon>,
         trailing: Trailing,
         accent: Option<Role>,
+        badge: Option<Badge>,
+    },
+    /// A filter chip.
+    Chip {
+        label: String,
+        selected: bool,
+        icon: Option<Icon>,
+    },
+    /// The outlined track behind a segmented button's segments.
+    SegmentBar,
+    /// One segment; `labels` are all of the bar's, so every segment is as
+    /// wide as the widest.
+    Segment {
+        labels: Rc<Vec<String>>,
+        index: usize,
+        selected: bool,
     },
     /// A section heading above list rows.
     Section(String),
@@ -184,7 +213,25 @@ pub enum Widget {
         subtitle: Option<String>,
         color: Color,
         icon: Option<Icon>,
-        badge: Option<String>,
+        badge: Option<Badge>,
+        /// A cover in place of the color and icon, once it is loaded.
+        image: Option<crate::images::ImageSource>,
+    },
+    /// A row of cards turning in 3D; the cards are its children, laid out
+    /// at `card` size and drawn by the runtime.
+    Carousel {
+        selected: usize,
+        card: (f32, f32),
+        /// Whether it turns past either end; by default with four cards or more.
+        wraps: Option<bool>,
+        places: crate::widgets::Places,
+    },
+    /// A picture as wide as it is given and `aspect` times less tall.
+    Image {
+        src: crate::images::ImageSource,
+        fit: crate::images::Fit,
+        aspect: f32,
+        radius: Option<f32>,
     },
     /// The track behind a row of tabs.
     TabBar,
@@ -267,6 +314,7 @@ pub struct Element<M> {
     pub(crate) width: Size,
     pub(crate) height: Size,
     pub(crate) max_width: Option<f32>,
+    pub(crate) max_height: Option<f32>,
     pub(crate) padding: Insets,
     pub(crate) gap: f32,
     pub(crate) align: Align,
@@ -292,6 +340,7 @@ impl<M> Element<M> {
             width: Size::Fit,
             height: Size::Fit,
             max_width: None,
+            max_height: None,
             padding: Insets::ZERO,
             gap: 0.0,
             align: Align::Start,
@@ -350,6 +399,12 @@ impl<M> Element<M> {
 
     pub fn max_width(mut self, w: f32) -> Self {
         self.max_width = Some(w);
+        self
+    }
+
+    /// At most this tall, also when it fills its parent's height.
+    pub fn max_height(mut self, h: f32) -> Self {
+        self.max_height = Some(h);
         self
     }
 
@@ -516,7 +571,8 @@ impl<M> Element<M> {
                 || self.on.press.is_some()
                 || self.on.change.is_some()
                 || self.on.adjust.is_some()
-                || self.on.secondary.is_some())
+                || self.on.secondary.is_some()
+                || matches!(self.widget, Widget::Carousel { .. }))
     }
 }
 
@@ -576,7 +632,10 @@ impl<M> Element<M> {
 
     pub fn icon(mut self, i: Icon) -> Self {
         match &mut self.widget {
-            Widget::Button { icon, .. } | Widget::ListRow { icon, .. } | Widget::Tile { icon, .. } => *icon = Some(i),
+            Widget::Button { icon, .. }
+            | Widget::ListRow { icon, .. }
+            | Widget::Tile { icon, .. }
+            | Widget::Chip { icon, .. } => *icon = Some(i),
             _ => {}
         }
         self
@@ -606,9 +665,24 @@ impl<M> Element<M> {
         self
     }
 
-    pub fn badge(mut self, b: impl Into<String>) -> Self {
-        if let Widget::Tile { badge, .. } = &mut self.widget {
-            *badge = Some(b.into());
+    /// A text badge, a count or short word, on an icon, button, icon button,
+    /// list row or tile.
+    pub fn badge(self, b: impl Into<String>) -> Self {
+        self.set_badge(Badge::Text(b.into()))
+    }
+
+    /// A dot badge: something is new, without a count.
+    pub fn dot(self) -> Self {
+        self.set_badge(Badge::Dot)
+    }
+
+    fn set_badge(mut self, b: Badge) -> Self {
+        match &mut self.widget {
+            Widget::Icon { badge, .. }
+            | Widget::Button { badge, .. }
+            | Widget::ListRow { badge, .. }
+            | Widget::Tile { badge, .. } => *badge = Some(b),
+            _ => {}
         }
         self
     }
@@ -620,9 +694,62 @@ impl<M> Element<M> {
         self
     }
 
+    /// A surface's or an image's corner radius.
     pub fn radius(mut self, r: f32) -> Self {
-        if let Widget::Surface { radius, .. } = &mut self.widget {
-            *radius = r;
+        match &mut self.widget {
+            Widget::Surface { radius, .. } => *radius = r,
+            Widget::Image { radius, .. } => *radius = Some(r),
+            _ => {}
+        }
+        self
+    }
+
+    /// A carousel's card size in logical units, 240 × 320 by default. It
+    /// shrinks, cards and all, when its parent is too short.
+    pub fn card_size(mut self, w: f32, h: f32) -> Self {
+        if let Widget::Carousel { card, .. } = &mut self.widget {
+            *card = (w.max(1.0), h.max(1.0));
+            self.max_height = Some(h.max(1.0) * crate::widgets::CAROUSEL_ROOM);
+        }
+        self
+    }
+
+    /// Whether a carousel turns past either end to the other.
+    pub fn wraps(mut self, on: bool) -> Self {
+        if let Widget::Carousel { wraps, .. } = &mut self.widget {
+            *wraps = Some(on);
+        }
+        self
+    }
+
+    /// A carousel's card places; [`Places::shelf`](crate::widgets::Places::shelf) by default.
+    pub fn places(mut self, p: crate::widgets::Places) -> Self {
+        if let Widget::Carousel { places, .. } = &mut self.widget {
+            *places = p;
+        }
+        self
+    }
+
+    /// How an image fills its box; [`Fit::Cover`](crate::images::Fit) by default.
+    pub fn fit(mut self, f: crate::images::Fit) -> Self {
+        if let Widget::Image { fit, .. } = &mut self.widget {
+            *fit = f;
+        }
+        self
+    }
+
+    /// An image's width over its height; 16/9 by default.
+    pub fn aspect(mut self, w_over_h: f32) -> Self {
+        if let Widget::Image { aspect, .. } = &mut self.widget {
+            *aspect = w_over_h.max(0.05);
+        }
+        self
+    }
+
+    /// A tile's cover picture, shown in place of its color and icon once loaded.
+    pub fn image(mut self, src: impl Into<crate::images::ImageSource>) -> Self {
+        if let Widget::Tile { image, .. } = &mut self.widget {
+            *image = Some(src.into());
         }
         self
     }

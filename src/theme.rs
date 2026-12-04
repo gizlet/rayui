@@ -352,6 +352,12 @@ pub struct Motion {
     pub easing: Easing,
     /// Exponential smoothing rate (1/s) for scrolling and moving highlights.
     pub follow: f32,
+    /// A carousel's spring toward its front card: stiffness and damping.
+    pub turn: (f32, f32),
+    /// The spring that swings a carousel's front card back after a step.
+    pub swing: (f32, f32),
+    /// Seconds a carousel's cards take to grow in when it first shows.
+    pub entrance: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,7 +456,16 @@ impl Theme {
                 ],
             },
             states: StateLayers { hovered: 0.06, focused: 0.1, pressed: 0.16, disabled: 0.38 },
-            motion: Motion { short: 0.12, medium: 0.22, long: 0.36, easing: Easing::Standard, follow: 20.0 },
+            motion: Motion {
+                short: 0.12,
+                medium: 0.22,
+                long: 0.36,
+                easing: Easing::Standard,
+                follow: 20.0,
+                turn: (260.0, 24.0),
+                swing: (180.0, 11.0),
+                entrance: 0.4,
+            },
             density: Density::compact(),
         }
     }

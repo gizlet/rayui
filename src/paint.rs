@@ -123,6 +123,8 @@ pub struct Painter {
     pub h: f32,
     pub theme: Theme,
     pub fonts: Fonts,
+    /// Prepared pictures, by source and pixel size.
+    pub images: crate::images::Images,
     /// Seconds since start, for animations.
     pub time: f64,
     /// How strongly the focus pulses, 0–1: it settles once the user stops, so
@@ -134,6 +136,9 @@ pub struct Painter {
     pub origin: (f32, f32),
     /// Active clip rectangles in logical units, innermost last.
     clips: Vec<crate::geom::Rect>,
+    /// Off-screen pictures by owner and slot, and those used this frame.
+    targets: std::collections::HashMap<(u64, usize), Target>,
+    targets_used: std::collections::HashSet<(u64, usize)>,
     widths: std::collections::HashMap<(String, u32, Weight), f32>,
 }
 
@@ -161,11 +166,14 @@ impl Painter {
             h: SHORT_SIDE,
             theme,
             fonts,
+            images: crate::images::Images::default(),
             time: 0.0,
             pulse: 1.0,
             opacity: 1.0,
             origin: (0.0, 0.0),
             clips: Vec::new(),
+            targets: std::collections::HashMap::new(),
+            targets_used: std::collections::HashSet::new(),
             widths: std::collections::HashMap::new(),
         };
         p.resize();
@@ -481,6 +489,111 @@ impl Painter {
         wrap(self, text, max_w, size, weight)
     }
 
+    /// Draws with `draw` into the off-screen picture `key`, `w`×`h` pixels,
+    /// at `px` pixels per logical unit with logical point `origin` at its top
+    /// left, and returns it. The picture starts clear and keeps alpha
+    /// premultiplied, for [`Painter::turned`]. Pictures not painted in a frame
+    /// are let go at [`Painter::end_targets`].
+    pub fn paint_target(
+        &mut self,
+        key: (u64, usize),
+        w: u32,
+        h: u32,
+        origin: (f32, f32),
+        px: f32,
+        draw: impl FnOnce(&mut Painter),
+    ) -> ffi::Texture2D {
+        self.targets_used.insert(key);
+        let target = match self.targets.remove(&key) {
+            Some(t) if (t.rt.texture.width, t.rt.texture.height) == (w as i32, h as i32) => t,
+            _ => Target::new(w, h),
+        };
+        let saved = (self.scale, self.dpi, self.origin, std::mem::take(&mut self.clips), self.opacity);
+        unsafe {
+            // A scissor set for the screen would cut the picture too.
+            if !saved.3.is_empty() {
+                ffi::EndScissorMode();
+            }
+            ffi::BeginTextureMode(target.rt);
+            ffi::ClearBackground(Color { r: 0, g: 0, b: 0, a: 0 });
+            // Color blends as usual; alpha adds up, so the picture is premultiplied.
+            ffi::rlSetBlendFactorsSeparate(0x0302, 0x0303, 1, 0x0303, 0x8006, 0x8006);
+            ffi::BeginBlendMode(ffi::BlendMode::BLEND_CUSTOM_SEPARATE as i32);
+        }
+        self.scale = px;
+        self.dpi = 1.0;
+        self.origin = origin;
+        self.opacity = 1.0;
+        draw(self);
+        unsafe {
+            ffi::EndBlendMode();
+            ffi::EndTextureMode();
+        }
+        (self.scale, self.dpi, self.origin, self.clips, self.opacity) = saved;
+        self.apply_clip();
+        let tex = target.rt.texture;
+        self.targets.insert(key, target);
+        tex
+    }
+
+    /// Lets go of off-screen pictures not painted since the last call.
+    pub fn end_targets(&mut self) {
+        let used = std::mem::take(&mut self.targets_used);
+        self.targets.retain(|k, _| used.contains(k));
+    }
+
+    /// A premultiplied picture from [`Painter::paint_target`], `w`×`h`
+    /// centered on (cx, cy), turned `degrees` about its vertical axis and
+    /// seen from `distance` away: the near edge grows, the far one shrinks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turned(
+        &self,
+        tex: ffi::Texture2D,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        degrees: f32,
+        opacity: f32,
+        distance: f32,
+    ) {
+        let a = (opacity * self.opacity).clamp(0.0, 1.0);
+        if a <= 0.0 || w <= 0.0 || h <= 0.0 || tex.id == 0 {
+            return;
+        }
+        let (cx, cy) = (cx + self.origin.0, cy + self.origin.1);
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let strips = if degrees.abs() < 0.05 { 1 } else { 14 };
+        let corner = |u: f32| {
+            let x = (u - 0.5) * w;
+            let k = distance / (distance + x * sin).max(1e-3);
+            (cx + x * cos * k, h / 2.0 * k)
+        };
+        let t = (a * 255.0).round() as u8;
+        let s = self.scale;
+        unsafe {
+            ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32);
+            ffi::rlCheckRenderBatchLimit(4 * strips);
+            ffi::rlSetTexture(tex.id);
+            ffi::rlBegin(ffi::RL_QUADS as i32);
+            ffi::rlColor4ub(t, t, t, t);
+            for i in 0..strips {
+                let (u0, u1) = (i as f32 / strips as f32, (i + 1) as f32 / strips as f32);
+                let ((x0, h0), (x1, h1)) = (corner(u0), corner(u1));
+                // A render target is upside down.
+                for (u, v, x, y) in
+                    [(u0, 1.0, x0, cy - h0), (u0, 0.0, x0, cy + h0), (u1, 0.0, x1, cy + h1), (u1, 1.0, x1, cy - h1)]
+                {
+                    ffi::rlTexCoord2f(u, v);
+                    ffi::rlVertex2f(x * s, y * s);
+                }
+            }
+            ffi::rlEnd();
+            ffi::rlSetTexture(0);
+            ffi::EndBlendMode();
+        }
+    }
+
     /// The focus color: the primary color, pulsing toward its bright end while the user acts.
     pub fn focus_color(&self) -> Color {
         let c = self.theme.colors;
@@ -497,6 +610,25 @@ impl Painter {
             (x - gap - thick, y - gap - thick, w + 2.0 * (gap + thick), h + 2.0 * (gap + thick), radius + gap + thick);
         self.outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 6.0, alpha(c, 0.18));
         self.outline(x, y, w, h, r, thick, c);
+    }
+}
+
+/// An off-screen picture, let go with its owner.
+pub(crate) struct Target {
+    rt: ffi::RenderTexture2D,
+}
+
+impl Target {
+    fn new(w: u32, h: u32) -> Target {
+        let rt = unsafe { ffi::LoadRenderTexture(w.max(1) as i32, h.max(1) as i32) };
+        unsafe { ffi::SetTextureFilter(rt.texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32) };
+        Target { rt }
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        unsafe { ffi::UnloadRenderTexture(self.rt) };
     }
 }
 
