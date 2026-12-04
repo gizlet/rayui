@@ -404,7 +404,8 @@ fn sheet<M: Clone + 'static>(title: String, rows: Vec<Element<M>>, on_back: Opti
     let mut inner = column::<M>([]).fill_width();
     if !title.is_empty() {
         // The title lines up with the rows' text, which starts a row's padding in.
-        inner = inner.child(text(title).style(Type::Title).fill_width().shell(ShellPart::SheetTitle));
+        inner =
+            inner.child(row([text(title).style(Type::Title).fill_width()]).fill_width().shell(ShellPart::SheetTitle));
     }
     inner = inner.child(column(rows).fill_width().scroll().fill_height());
     let mut sheet = column([inner.fill()]).fill_width().max_width(640.0).padding(Insets::xy(12.0, 18.0));

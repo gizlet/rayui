@@ -1643,6 +1643,9 @@ mod tests {
         let title =
             l.nodes.iter().find(|n| matches!(&n.el.widget, Widget::Text { text, .. } if text == "Rocket Snail"));
         assert!(title.unwrap().rect.y >= sheet.y);
+        let row = l.nodes.iter().find(|n| matches!(&n.el.widget, Widget::ListRow { .. })).unwrap().rect;
+        let d = Theme::default().density;
+        assert_eq!(title.unwrap().rect.x, row.x + d.padding, "the title lines up with the rows' text");
     }
 
     #[test]
