@@ -272,6 +272,17 @@ pub(crate) fn chip_height(theme: &Theme) -> f32 {
     (theme.density.control_height * 0.72).round()
 }
 
+/// The height of a tile's title, subtitle and their padding.
+pub(crate) fn tile_text_height(theme: &Theme, subtitle: bool) -> f32 {
+    line_height(theme, Type::BodyStrong) + if subtitle { line_height(theme, Type::Caption) } else { 0.0 } + 24.0
+}
+
+/// The height of a tile's art when the tile is `h` tall: what the text leaves,
+/// so a tile given more height than it asked for gets a taller cover.
+pub(crate) fn tile_art_height(theme: &Theme, h: f32, subtitle: bool) -> f32 {
+    (h - tile_text_height(theme, subtitle)).max(0.0)
+}
+
 pub(crate) fn line_height(theme: &Theme, t: Type) -> f32 {
     let s = theme.text(t);
     s.size * s.line
@@ -327,9 +338,7 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
         Widget::Tile { subtitle, .. } => {
             // Drawing derives the art's height from the width the tile gets, so measure with it too.
             let w = max_w;
-            let title = line_height(theme, Type::BodyStrong);
-            let sub = if subtitle.is_some() { line_height(theme, Type::Caption) } else { 0.0 };
-            (w, w * 0.56 + title + sub + 24.0)
+            (w, w * 0.56 + tile_text_height(theme, subtitle.is_some()))
         }
         Widget::Tab { label, .. } => {
             let s = theme.text(Type::Label);

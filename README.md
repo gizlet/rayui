@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.2.1" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.4.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -99,8 +99,9 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | --- | --- |
 | [`app`](src/app.rs) | `App`, `run`, the frame loop on desktops, Gizlet OS and the web, and scripted input for screenshots |
 | [`element`](src/element.rs) | `Element`, sizes, containers, handlers |
-| [`widgets`](src/widgets/mod.rs) | Builders: `row`, `column`, `grid`, `stack`, `text`, `button`, `list_row`, `switch`, `slider`, `progress`, `tile`, `tabs`, `card`, `field` and more; [`draw.rs`](src/widgets/draw.rs) draws them |
-| [`shell`](src/shell.rs) | `page` (title, status, tabs, body, hint bar), `dialog`, `toast`, the `Nav` page stack, and the shell's strings in English and Chinese |
+| [`widgets`](src/widgets/mod.rs) | Builders: `row`, `column`, `grid`, `stack`, `text`, `button`, `icon_button`, `list_row`, `switch`, `slider`, `progress`, `tile`, `chip`, `segmented`, `tabs`, `card`, `field`, `image`, `carousel` and more, with badges and radio rows; [`draw.rs`](src/widgets/draw.rs) draws them |
+| [`shell`](src/shell.rs) | `page` (title, status, tabs, body, hint bar), `dialog`, `menu`, `picker`, `toast`, the `Nav` page stack, and the shell's strings in English and Chinese |
+| [`images`](src/images.rs) | Pictures for `image` and tile covers: decoded off the main thread, fitted and scaled to the screen's pixels with rounded corners, drawn 1:1 |
 | [`keyboard`](src/keyboard.rs) | The on-screen keyboard |
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
@@ -133,7 +134,8 @@ The Tokens tab starts with regular and bold mixed-language text, a narrow wrappi
 | --- | --- |
 | Desktop | `cargo build` (raylib-sys builds raylib; on Linux it needs the X11 and GL development packages) |
 | Gizlet OS | `GIZLET_RAYLIB_LIB=<dir with libraylib.so> cargo build --release --target aarch64-unknown-linux-gnu --features gizlet-os`. [rayui-gallery](https://github.com/gizlet/rayui-gallery) shows the full packaging. |
-| Web | `scripts/web.sh` builds the gallery with emscripten into `web/dist` |
+| Web | `scripts/web.sh` builds the gallery with emscripten into `web/dist`, with the page and the components' pictures |
+| Component pictures | `scripts/specimens.sh` renders each component with [`examples/specimens`](examples/specimens/main.rs) into `web/components/` for rayui.gizlet.io; it needs a desktop with a display and ImageMagick. Run it, and commit the pictures, when a component's look changes. |
 
 `cargo test` runs the layout, focus, hit testing, input and runtime tests without a window.
 

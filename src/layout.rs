@@ -746,4 +746,15 @@ pub(crate) mod tests {
         assert_eq!((rect_of(&l, 1).w, rect_of(&l, 1).h), (320.0, 180.0));
         assert_eq!((rect_of(&l, 2).w, rect_of(&l, 2).h), (100.0, 100.0));
     }
+
+    #[test]
+    fn a_tile_given_more_height_grows_its_cover_and_keeps_its_text_at_the_bottom() {
+        let theme = Theme::default();
+        let el: Element<()> = column([tile("t", crate::theme::rgb(0)).detail("d").width(Size::Fixed(200.0))]);
+        let l = lay(&el, 400.0, 600.0);
+        let r = rect_of(&l, 1);
+        assert!((crate::widgets::tile_art_height(&theme, r.h, true) - 112.0).abs() < 1e-3, "{r:?}");
+        let tall = crate::widgets::tile_art_height(&theme, r.h + 80.0, true);
+        assert!((tall - 192.0).abs() < 1e-3);
+    }
 }

@@ -237,7 +237,9 @@ fn button(
     let st = p.theme.text(Type::Label);
     let iw = if icon.is_some() { st.size + 10.0 } else { 0.0 };
     let bw = badge.map_or(0.0, |b| badge_width(p, b) + 8.0);
-    let label = p.fit(label, (r.w - p.theme.density.padding * 2.0 - iw - bw).max(0.0), st.size, st.weight);
+    // The button was sized for the label; leave slack so rounding between
+    // measuring and drawing never shortens it. The group stays centred.
+    let label = p.fit(label, (r.w - r.h * 0.6 - iw - bw).max(0.0), st.size, st.weight);
     let lw = p.measure(&label, st.size, st.weight);
     let x = r.cx() - (iw + lw + bw) / 2.0;
     if let Some(i) = icon {
@@ -474,9 +476,7 @@ fn tile(
     let radius = p.theme.shape.large;
     // The art takes whatever height the title and subtitle leave, so a tile
     // given more than it asked for (a carousel card) gets a taller cover.
-    let text_h = line_height(&p.theme, Type::BodyStrong)
-        + if subtitle.is_some() { line_height(&p.theme, Type::Caption) } else { 0.0 }
-        + 24.0;
+    let text_h = super::tile_text_height(&p.theme, subtitle.is_some());
     // The cover is prepared at the tile's resting size, so the focus pop
     // only stretches it.
     let cover = image.and_then(|src| {
@@ -491,7 +491,7 @@ fn tile(
     }
     p.shadow(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7);
     p.rect(r.x, r.y, r.w, r.h, radius, if s.hovered || s.focused { c.surface_variant } else { c.surface });
-    let art_h = (r.h - text_h).max(0.0);
+    let art_h = super::tile_art_height(&p.theme, r.h, subtitle.is_some());
     if let Some(tex) = cover {
         p.texture(tex, r.x, r.y, r.w, art_h, disabled(p, rgb(0xffffff), s));
     } else {
