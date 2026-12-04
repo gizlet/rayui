@@ -61,6 +61,8 @@ pub struct Strings {
     pub space: &'static str,
     pub done: &'static str,
     pub delete: &'static str,
+    /// Left and right on a carousel.
+    pub browse: &'static str,
 }
 
 impl Strings {
@@ -74,6 +76,7 @@ impl Strings {
         space: "Space",
         done: "Done",
         delete: "Delete",
+        browse: "Browse",
     };
 
     pub const ZH: Strings = Strings {
@@ -86,6 +89,7 @@ impl Strings {
         space: "空格",
         done: "完成",
         delete: "删除",
+        browse: "浏览",
     };
 
     /// For a language tag such as `zh-CN` or `en`.

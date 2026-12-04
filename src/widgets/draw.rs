@@ -93,6 +93,8 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             list_row(p, r, label, detail.as_deref(), *icon, trailing, accent.map(|a| c.role(a)), badge.as_ref(), cx)
         }
         Widget::Chip { label, selected, icon } => chip(p, r, label, *selected, *icon, s),
+        // The runtime draws a carousel's cards.
+        Widget::Carousel { .. } => {}
         Widget::SegmentBar => {
             p.outline(r.x, r.y, r.w, r.h, r.h / 2.0, 1.5, disabled(p, c.outline, s));
         }

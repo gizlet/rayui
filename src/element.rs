@@ -217,6 +217,15 @@ pub enum Widget {
         /// A cover in place of the color and icon, once it is loaded.
         image: Option<crate::images::ImageSource>,
     },
+    /// A row of cards turning in 3D; the cards are its children, laid out
+    /// at `card` size and drawn by the runtime.
+    Carousel {
+        selected: usize,
+        card: (f32, f32),
+        /// Whether it turns past either end; by default with four cards or more.
+        wraps: Option<bool>,
+        places: crate::widgets::Places,
+    },
     /// A picture as wide as it is given and `aspect` times less tall.
     Image {
         src: crate::images::ImageSource,
@@ -562,7 +571,8 @@ impl<M> Element<M> {
                 || self.on.press.is_some()
                 || self.on.change.is_some()
                 || self.on.adjust.is_some()
-                || self.on.secondary.is_some())
+                || self.on.secondary.is_some()
+                || matches!(self.widget, Widget::Carousel { .. }))
     }
 }
 
@@ -690,6 +700,32 @@ impl<M> Element<M> {
             Widget::Surface { radius, .. } => *radius = r,
             Widget::Image { radius, .. } => *radius = Some(r),
             _ => {}
+        }
+        self
+    }
+
+    /// A carousel's card size in logical units, 240 × 320 by default. It
+    /// shrinks, cards and all, when its parent is too short.
+    pub fn card_size(mut self, w: f32, h: f32) -> Self {
+        if let Widget::Carousel { card, .. } = &mut self.widget {
+            *card = (w.max(1.0), h.max(1.0));
+            self.max_height = Some(h.max(1.0) * crate::widgets::CAROUSEL_ROOM);
+        }
+        self
+    }
+
+    /// Whether a carousel turns past either end to the other.
+    pub fn wraps(mut self, on: bool) -> Self {
+        if let Widget::Carousel { wraps, .. } = &mut self.widget {
+            *wraps = Some(on);
+        }
+        self
+    }
+
+    /// A carousel's card places; [`Places::shelf`](crate::widgets::Places::shelf) by default.
+    pub fn places(mut self, p: crate::widgets::Places) -> Self {
+        if let Widget::Carousel { places, .. } = &mut self.widget {
+            *places = p;
         }
         self
     }

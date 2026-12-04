@@ -101,6 +101,11 @@ pub fn measure<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) 
 
 fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
     let max_w = clamp_w(el, max_w).max(0.0);
+    if let Widget::Carousel { card, .. } = &el.widget {
+        let w = if let Size::Fixed(w) = el.width { w } else { max_w };
+        let h = if let Size::Fixed(h) = el.height { h } else { card.1 * crate::widgets::CAROUSEL_ROOM };
+        return (clamp_w(el, w), clamp_h(el, h));
+    }
     let outer_w = match el.width {
         Size::Fixed(w) => w,
         _ => max_w,
@@ -265,6 +270,15 @@ fn arrange<'a, M>(
         arrange(c, r, cid, Some(index), child_clip, layer, child_scroller, cx, out);
     };
 
+    // A carousel's cards all sit at its middle at card size; the runtime
+    // places them in 3D when it draws.
+    if let Widget::Carousel { card, .. } = &el.widget {
+        for (i, c) in el.children.iter().enumerate() {
+            place(i, c, Rect::new(inner.cx() - card.0 / 2.0, inner.cy() - card.1 / 2.0, card.0, card.1), cx, out);
+        }
+        out.nodes[index].end = out.nodes.len();
+        return;
+    }
     match el.container {
         Container::Flex(axis) => {
             let row = axis == Axis::Row;
@@ -446,7 +460,10 @@ impl<M> Layout<'_, M> {
             // Out of view inside a scroller is still reachable: moving there scrolls it in.
             .filter(|&i| {
                 let n = &self.nodes[i];
-                n.el.takes_focus() && self.reachable(i, &range) && (!n.clip.is_empty() || n.scroller.is_some())
+                n.el.takes_focus()
+                    && self.reachable(i, &range)
+                    && (!n.clip.is_empty() || n.scroller.is_some())
+                    && !self.in_carousel(i)
             })
             .collect()
     }
@@ -460,6 +477,7 @@ impl<M> Layout<'_, M> {
             (n.el.takes_focus() || n.el.on.select.is_some() || n.el.on.tap.is_some())
                 && self.reachable(i, &range)
                 && under(n)
+                && !self.in_carousel(i)
         })?;
         // A tap target (a scrim) counts only where nothing drawn over it is.
         if self.nodes[i].el.on.tap.is_some() {
@@ -479,6 +497,12 @@ impl<M> Layout<'_, M> {
             let n = &self.nodes[i];
             n.el.scroll && n.rect.contains(x, y) && n.clip.contains(x, y)
         })
+    }
+
+    /// Whether node `i` is part of a carousel's card: the carousel takes the
+    /// focus and the pointer for its cards.
+    pub fn in_carousel(&self, i: usize) -> bool {
+        self.ancestry(i).skip(1).any(|k| matches!(self.nodes[k].el.widget, Widget::Carousel { .. }))
     }
 
     pub fn index_of(&self, id: Id) -> Option<usize> {

@@ -37,6 +37,143 @@ pub struct ScrollState {
     pub max: f32,
 }
 
+/// A value pulled toward its target by a damped spring.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Spring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+}
+
+impl Spring {
+    fn at(v: f32) -> Spring {
+        Spring { value: v, velocity: 0.0, target: v }
+    }
+
+    fn step(&mut self, (k, c): (f32, f32), dt: f32) {
+        let h = dt / 4.0;
+        for _ in 0..4 {
+            self.velocity += (k * (self.target - self.value) - c * self.velocity) * h;
+            self.value += self.velocity * h;
+        }
+    }
+
+    /// Snaps to the target once there; true when at rest.
+    fn settle(&mut self) -> bool {
+        if (self.target - self.value).abs() < 0.001 && self.velocity.abs() < 0.001 {
+            self.value = self.target;
+            self.velocity = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A pointer turning a carousel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drag {
+    x0: f32,
+    pos0: f32,
+    moved: bool,
+    last_x: f32,
+    last_t: f64,
+    /// Logical units per second.
+    v: f32,
+}
+
+/// What a carousel keeps between frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turning {
+    /// Where the row is, in cards; it counts on past the ends of a wrapping row.
+    pos: Spring,
+    /// The front card's extra turn, in degrees.
+    swing: Spring,
+    /// The front card as the runtime last set or saw it.
+    selected: usize,
+    born: f64,
+    drag: Option<Drag>,
+}
+
+impl Turning {
+    fn new(selected: usize, now: f64) -> Turning {
+        Turning { pos: Spring::at(selected as f32), swing: Spring::default(), selected, born: now, drag: None }
+    }
+}
+
+/// A carousel's settings and size, read from its node.
+#[derive(Clone, Copy, Debug)]
+struct Shelf {
+    selected: usize,
+    n: usize,
+    wraps: bool,
+    card: (f32, f32),
+    places: crate::widgets::Places,
+    /// How much the cards shrink to fit the carousel's height.
+    s: f32,
+}
+
+fn shelf<M>(layout: &Layout<M>, i: usize) -> Option<Shelf> {
+    let n = &layout.nodes[i];
+    let Widget::Carousel { selected, card, wraps, places } = &n.el.widget else { return None };
+    let count = n.el.children.len();
+    let room = card.1 * crate::widgets::CAROUSEL_ROOM;
+    Some(Shelf {
+        selected: (*selected).min(count.saturating_sub(1)),
+        n: count,
+        wraps: wraps.unwrap_or(count >= 4),
+        card: *card,
+        places: *places,
+        s: (n.rect.h / room).clamp(0.05, 1.0),
+    })
+}
+
+/// The direct children of node `i`.
+fn children<M>(layout: &Layout<M>, i: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut k = i + 1;
+    while k < layout.nodes[i].end {
+        out.push(k);
+        k = layout.nodes[k].end;
+    }
+    out
+}
+
+/// How far card `k` is from the front when the row is at `pos`.
+fn card_distance(k: usize, pos: f32, n: usize, wraps: bool) -> f32 {
+    let mut d = k as f32 - pos;
+    if wraps && n > 0 {
+        let nf = n as f32;
+        d = d.rem_euclid(nf);
+        if d > nf / 2.0 {
+            d -= nf;
+        }
+    }
+    d
+}
+
+/// A carousel's cards near enough to draw, and how far each is from the
+/// front, far ones first.
+fn visible_cards(pos: f32, n: usize, wraps: bool) -> Vec<(usize, f32)> {
+    let mut out: Vec<(usize, f32)> =
+        (0..n).map(|k| (k, card_distance(k, pos, n, wraps))).filter(|(_, d)| d.abs() < 2.95).collect();
+    out.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    out
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    let c1 = 1.70158;
+    1.0 + (c1 + 1.0) * t * t * t + c1 * t * t
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Room around a carousel card's picture for its shadow, in logical units.
+const CARD_PAD: f32 = 12.0;
+
 /// Seconds a focus "pop" lasts.
 const POP_SECONDS: f64 = 0.22;
 /// Fade-out of a toast.
@@ -62,6 +199,7 @@ pub struct Runtime {
     scope_focus: HashMap<Id, Id>,
     reveal: bool,
     sounds: Vec<Sfx>,
+    carousels: HashMap<Id, Turning>,
 }
 
 fn slider_value(w: &Widget) -> Option<f32> {
@@ -239,6 +377,10 @@ impl Runtime {
                 Action::Move(dir) => {
                     if let Some(i) = focus {
                         let el = layout.nodes[i].el;
+                        if dir.horizontal() && matches!(el.widget, Widget::Carousel { .. }) {
+                            self.turn(layout, i, dir.sign() as i32, now, &mut msgs);
+                            continue;
+                        }
                         if dir.horizontal() && (el.on.change.is_some() || el.on.adjust.is_some()) {
                             self.adjust(layout, i, dir.sign(), &mut msgs);
                             continue;
@@ -270,41 +412,55 @@ impl Runtime {
                 }
                 Action::Adjust(steps) => {
                     if let Some(i) = focus {
-                        self.adjust(layout, i, steps, &mut msgs);
+                        if matches!(layout.nodes[i].el.widget, Widget::Carousel { .. }) {
+                            self.turn(layout, i, steps.signum() as i32, now, &mut msgs);
+                        } else {
+                            self.adjust(layout, i, steps, &mut msgs);
+                        }
                     }
                 }
                 Action::Activate => {
-                    if let Some((m, _)) = focus.and_then(|i| layout.nodes[i].el.on.press.as_ref()) {
+                    let acting = focus.map(|i| self.acting(layout, i));
+                    if let Some((m, _)) = acting.and_then(|i| layout.nodes[i].el.on.press.as_ref()) {
                         msgs.push(m.clone());
                         self.sounds.push(Sfx::Confirm);
                     }
                 }
                 Action::Secondary => {
-                    if let Some((m, _)) = focus.and_then(|i| layout.nodes[i].el.on.secondary.as_ref()) {
+                    let acting = focus.map(|i| self.acting(layout, i));
+                    if let Some((m, _)) = acting.and_then(|i| layout.nodes[i].el.on.secondary.as_ref()) {
                         msgs.push(m.clone());
                         self.sounds.push(Sfx::Confirm);
                     }
                 }
                 Action::Back => {
-                    if let Some((m, _)) = self.scope_handler(layout, focus, |e| e.on.back.as_ref()) {
+                    if let Some((m, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.back.as_ref())
+                    {
                         msgs.push(m.clone());
                         self.sounds.push(Sfx::Back);
                     }
                 }
                 Action::Page(d) => {
-                    if let Some((f, _)) = self.scope_handler(layout, focus, |e| e.on.page.as_ref()) {
+                    if let Some((f, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.page.as_ref())
+                    {
                         msgs.push(f(d));
                         self.sounds.push(Sfx::Move);
                     }
                 }
                 Action::Tertiary => {
-                    if let Some((m, _)) = self.scope_handler(layout, focus, |e| e.on.tertiary.as_ref()) {
+                    if let Some((m, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.tertiary.as_ref())
+                    {
                         msgs.push(m.clone());
                         self.sounds.push(Sfx::Confirm);
                     }
                 }
                 Action::Menu => {
-                    if let Some((m, _)) = self.scope_handler(layout, focus, |e| e.on.menu.as_ref()) {
+                    if let Some((m, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.menu.as_ref())
+                    {
                         msgs.push(m.clone());
                         self.sounds.push(Sfx::Confirm);
                     }
@@ -352,6 +508,93 @@ impl Runtime {
         }
     }
 
+    /// The element whose handlers the focus's buttons use: itself, or a
+    /// focused carousel's front card.
+    fn acting<M>(&self, layout: &Layout<M>, i: usize) -> usize {
+        match shelf(layout, i) {
+            Some(sh) => children(layout, i).get(sh.selected).copied().unwrap_or(i),
+            None => i,
+        }
+    }
+
+    fn turning(&mut self, layout_id: Id, selected: usize, now: f64) -> &mut Turning {
+        self.carousels.entry(layout_id).or_insert_with(|| Turning::new(selected, now))
+    }
+
+    /// Turns carousel `i` by `by` cards, or nudges it at either end of a row
+    /// that does not wrap.
+    fn turn<M: Clone>(&mut self, layout: &Layout<M>, i: usize, by: i32, now: f64, msgs: &mut Vec<M>) {
+        let Some(sh) = shelf(layout, i) else { return };
+        if sh.n == 0 || by == 0 {
+            return;
+        }
+        let n = sh.n as i32;
+        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+        let cur = st.selected as i32;
+        let to = if sh.wraps { cur + by } else { (cur + by).clamp(0, n - 1) };
+        let toward = by.signum() as f32;
+        if to == cur {
+            st.swing.velocity -= toward * 160.0;
+            return;
+        }
+        st.swing.velocity -= toward * 220.0;
+        st.pos.target += (to - cur) as f32;
+        st.selected = to.rem_euclid(n) as usize;
+        let selected = st.selected;
+        if let Some(f) = &layout.nodes[i].el.on.select {
+            msgs.push(f(selected));
+            self.sounds.push(Sfx::Move);
+        }
+    }
+
+    /// A pointer let go of carousel `i` at `x`: a drag settles on a card, a
+    /// click selects a side card or presses the front one.
+    fn release_carousel<M: Clone>(&mut self, layout: &Layout<M>, i: usize, x: f32, now: f64, msgs: &mut Vec<M>) {
+        let Some(sh) = shelf(layout, i) else { return };
+        if sh.n == 0 {
+            return;
+        }
+        let r = layout.nodes[i].rect;
+        let unit = 0.98 * sh.card.0 * sh.s;
+        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+        let drag = st.drag.take();
+        if let Some(g) = drag.filter(|g| g.moved) {
+            let mut to = (st.pos.value - g.v / unit * 0.18).round();
+            if !sh.wraps {
+                to = to.clamp(0.0, (sh.n - 1) as f32);
+            }
+            st.pos.target = to;
+            let selected = (to as i64).rem_euclid(sh.n as i64) as usize;
+            let changed = selected != st.selected;
+            st.selected = selected;
+            if let (true, Some(f)) = (changed, &layout.nodes[i].el.on.select) {
+                msgs.push(f(selected));
+                self.sounds.push(Sfx::Move);
+            }
+            return;
+        }
+        let pos = st.pos.value;
+        let hit = visible_cards(pos, sh.n, sh.wraps)
+            .into_iter()
+            .filter(|&(_, d)| {
+                let p = sh.places.place(d);
+                let cx = r.cx() + p[0] * sh.card.0 * sh.s;
+                (x - cx).abs() <= sh.card.0 * sh.s * p[1] / 2.0
+            })
+            .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        match hit {
+            Some((_, d)) if d.round() as i32 == 0 => {
+                let front = children(layout, i).get(sh.selected).copied();
+                if let Some((m, _)) = front.and_then(|k| layout.nodes[k].el.on.press.as_ref()) {
+                    msgs.push(m.clone());
+                    self.sounds.push(Sfx::Confirm);
+                }
+            }
+            Some((_, d)) => self.turn(layout, i, d.round() as i32, now, msgs),
+            None => {}
+        }
+    }
+
     /// The nearest handler from the focus outward, or from the active layer's root.
     fn scope_handler<'a, M, T>(
         &self,
@@ -376,6 +619,9 @@ impl Runtime {
                     if pointer == id {
                         // A drag ends when its target is disabled or covered by a modal.
                         match layout.index_of(pid).filter(|&i| layout.reachable(i, &layout.active_range())) {
+                            Some(i) if matches!(layout.nodes[i].el.widget, Widget::Carousel { .. }) => {
+                                self.drag_carousel(layout, i, x, now)
+                            }
                             Some(i) => self.drag(layout, i, x, theme, msgs),
                             None => self.pressed = None,
                         }
@@ -389,6 +635,11 @@ impl Runtime {
                     if layout.nodes[i].el.takes_focus() {
                         self.set_focus(layout, i, now);
                     }
+                    if let Some(sh) = shelf(layout, i) {
+                        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+                        let pos0 = st.pos.value;
+                        st.drag = Some(Drag { x0: x, pos0, moved: false, last_x: x, last_t: now, v: 0.0 });
+                    }
                     self.drag(layout, i, x, theme, msgs);
                 }
             }
@@ -398,6 +649,10 @@ impl Runtime {
                     return;
                 }
                 self.pressed = None;
+                if let Some(i) = layout.index_of(pid).filter(|&i| shelf(layout, i).is_some()) {
+                    self.release_carousel(layout, i, x, now, msgs);
+                    return;
+                }
                 let Some(i) = layout.hit(x, y).filter(|&i| layout.nodes[i].id == pid) else { return };
                 let n = &layout.nodes[i];
                 if let (Some(f), Widget::Tab { index, .. }) = (&n.el.on.select, &n.el.widget) {
@@ -429,6 +684,27 @@ impl Runtime {
                     s.target = (s.target + d).clamp(0.0, s.max);
                 }
             }
+        }
+    }
+
+    /// A dragged carousel follows the pointer, a card per card width.
+    fn drag_carousel<M>(&mut self, layout: &Layout<M>, i: usize, x: f32, now: f64) {
+        let Some(sh) = shelf(layout, i) else { return };
+        let unit = 0.98 * sh.card.0 * sh.s;
+        let st = self.turning(layout.nodes[i].id, sh.selected, now);
+        let Some(g) = st.drag.as_mut() else { return };
+        if (x - g.x0).abs() > 6.0 {
+            g.moved = true;
+        }
+        let dt = (now - g.last_t) as f32;
+        if dt > 0.0 {
+            g.v = (x - g.last_x) / dt;
+        }
+        g.last_x = x;
+        g.last_t = now;
+        if g.moved {
+            st.pos.value = g.pos0 - (x - g.x0) / unit;
+            st.pos.velocity = 0.0;
         }
     }
 
@@ -548,12 +824,43 @@ impl Runtime {
             moving |= live(&n.el.widget) && !n.rect.intersect(&n.clip).is_empty();
         }
         self.seen.retain(|id, _| alive.contains(id));
+        let mut shelves = std::collections::HashSet::new();
+        for (i, n) in layout.nodes.iter().enumerate() {
+            let Some(sh) = shelf(layout, i) else { continue };
+            shelves.insert(n.id);
+            let st = self.carousels.entry(n.id).or_insert_with(|| Turning::new(sh.selected, now));
+            // The app chose another card: turn the short way round to it.
+            if st.selected != sh.selected && st.drag.is_none() {
+                let mut delta = sh.selected as i32 - st.selected as i32;
+                if sh.wraps && sh.n > 0 {
+                    let count = sh.n as i32;
+                    delta = delta.rem_euclid(count);
+                    if delta > count / 2 {
+                        delta -= count;
+                    }
+                }
+                st.pos.target += delta as f32;
+                st.selected = sh.selected;
+            }
+            if !sh.wraps && st.drag.is_none() {
+                st.pos.target = sh.selected as f32;
+            }
+            if st.drag.is_none() {
+                st.pos.step(theme.motion.turn, dt);
+            }
+            st.swing.step(theme.motion.swing, dt);
+            let rest = st.drag.is_none() & st.pos.settle() & st.swing.settle();
+            moving |= !rest || ((now - st.born) as f32) < theme.motion.entrance;
+        }
+        self.carousels.retain(|id, _| shelves.contains(id));
         moving || now - self.focus_at < POP_SECONDS
     }
 
     /// The hints for the focused element and its scopes, left to right.
     pub fn hints<M>(&self, layout: &Layout<M>, strings: &Strings) -> Vec<Hint> {
-        let focus = self.focus.and_then(|id| layout.index_of(id));
+        let focused = self.focus.and_then(|id| layout.index_of(id));
+        let browse = focused.is_some_and(|i| shelf(layout, i).is_some());
+        let focus = focused.map(|i| self.acting(layout, i));
         let mut out = Vec::new();
         let range = layout.active_range();
         let start = focus.unwrap_or(range.start);
@@ -580,6 +887,9 @@ impl Runtime {
             if el.on.change.is_some() || el.on.adjust.is_some() {
                 out.push(hint(Glyph::Adjust, strings.change.into()));
             }
+        }
+        if browse {
+            out.push(hint(Glyph::Adjust, strings.browse.into()));
         }
         if let Some(l) = find(&|e| e.on.back.as_ref().map(|b| b.1.clone())) {
             out.push(hint(Glyph::Back, l.unwrap_or_else(|| strings.back.into())));
@@ -699,6 +1009,18 @@ impl Runtime {
                 disabled_until = Some(n.end);
             }
             let states = self.states(layout, i, disabled_until.is_some(), now);
+            if matches!(n.el.widget, Widget::Carousel { .. }) {
+                let clipped = n.clip != screen;
+                if clipped {
+                    p.push_clip(n.clip);
+                }
+                self.draw_carousel(p, layout, i, states, now, status, hints, swap_ab);
+                if clipped {
+                    p.pop_clip();
+                }
+                i = n.end;
+                continue;
+            }
             if Some(i) == focus && states.focused {
                 if n.end > i + 1 {
                     draw_node(p, i, states, false);
@@ -714,6 +1036,85 @@ impl Runtime {
         }
         p.opacity = 1.0;
         p.origin = (0.0, 0.0);
+    }
+
+    /// Draws carousel `i`: each visible card painted into its own picture,
+    /// then the front card's shadow, the pictures turned in 3D from far to
+    /// near, and the focus ring around the front card.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_carousel<M>(
+        &self,
+        p: &mut Painter,
+        layout: &Layout<M>,
+        i: usize,
+        states: States,
+        now: f64,
+        status: &Status,
+        hints: &[Hint],
+        swap_ab: bool,
+    ) {
+        let Some(sh) = shelf(layout, i) else { return };
+        let node = &layout.nodes[i];
+        let cards = children(layout, i);
+        let st = self.carousels.get(&node.id).copied().unwrap_or_else(|| Turning::new(sh.selected, now));
+        let age = (now - st.born) as f32;
+        let appear = ease_out_back(age / p.theme.motion.entrance.max(0.01));
+        let fade = ease_out_cubic(age / 0.25);
+        let (cw, ch) = sh.card;
+        let s = sh.s;
+        let px = p.scale * p.dpi * s;
+        let (tw, th) = (((cw + 2.0 * CARD_PAD) * px).round() as u32, ((ch + 2.0 * CARD_PAD) * px).round() as u32);
+        let shown = visible_cards(st.pos.value, sh.n, sh.wraps);
+        let card_states = States { disabled: states.disabled, ..States::default() };
+        let mut faces = Vec::with_capacity(shown.len());
+        for (slot, &(k, d)) in shown.iter().enumerate() {
+            let Some(&root) = cards.get(k) else { continue };
+            let r = layout.nodes[root].rect;
+            let origin = (CARD_PAD - r.x, CARD_PAD - r.y);
+            let tex = p.paint_target((node.id, slot), tw, th, origin, px, |p| {
+                for n in &layout.nodes[root..layout.nodes[root].end] {
+                    let anim = self.anim.get(&n.id).copied().unwrap_or(0.0);
+                    let cx = DrawCx { states: card_states, anim, status, hints, swap_ab };
+                    draw(p, &n.el.widget, n.rect, &cx);
+                }
+            });
+            faces.push((tex, d));
+        }
+        let (mid_x, mid_y) = (node.rect.cx(), node.rect.cy());
+        let radius = p.theme.shape.large * s;
+        let shadow = p.theme.elevation.level(2);
+        let grow = 0.86 + (1.0 - 0.86) * appear;
+        let box_of = |d: f32| {
+            let pl = sh.places.place(d);
+            let k = pl[1] * grow * s;
+            (mid_x + pl[0] * cw * s, cw * k, ch * k)
+        };
+        for &(_, d) in &shown {
+            let near = (1.0 - d.abs()).max(0.0);
+            if near > 0.0 {
+                let (cx, w, h) = box_of(d);
+                p.shadow(cx - w / 2.0, mid_y - h / 2.0, w, h, radius, shadow.spread, shadow.strength * near * fade);
+            }
+        }
+        for &(tex, d) in &faces {
+            let pl = sh.places.place(d);
+            let near = (1.0 - d.abs()).max(0.0);
+            let k = pl[1] * grow * s;
+            let (cx, w, h) = (mid_x + pl[0] * cw * s, (cw + 2.0 * CARD_PAD) * k, (ch + 2.0 * CARD_PAD) * k);
+            p.turned(tex, cx, mid_y, w, h, pl[2] + st.swing.value * near, pl[3] * fade, 3.8 * cw * s);
+        }
+        if states.focused {
+            if let Some(&(_, d)) = shown.iter().min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
+                let ring = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0);
+                if ring > 0.0 {
+                    let (cx, w, h) = box_of(d);
+                    let before = p.opacity;
+                    p.opacity *= ring;
+                    p.focus_ring(cx - w / 2.0, mid_y - h / 2.0, w, h, radius, states.pop);
+                    p.opacity = before;
+                }
+            }
+        }
     }
 
     /// Whether a text field takes the keyboard now.
@@ -1275,5 +1676,168 @@ mod tests {
         assert_eq!(l.nodes[1].rect.y, 140.0);
         let tight = lay(&el, 200.0, 80.0);
         assert_eq!(tight.nodes[1].rect.h, 60.0, "less room than the maximum: it takes what is left");
+    }
+
+    fn shelf_page(selected: usize, n: u8, wraps: Option<bool>) -> Element<Msg> {
+        let cards = (0..n)
+            .map(|i| {
+                tile(format!("game {i}"), crate::theme::rgb(0x336699))
+                    .on_press_hint(Msg::Press(i), "Open")
+                    .on_secondary(Msg::Press(100 + i), "Options")
+            })
+            .collect();
+        let mut c = carousel(selected, cards, Msg::Tab);
+        if let Some(w) = wraps {
+            c = c.wraps(w);
+        }
+        shelled(crate::shell::page("p").body(column([c]).fill()).on_back(Msg::Back).into())
+    }
+
+    fn carousel_node<M>(l: &Layout<M>) -> usize {
+        l.nodes.iter().position(|n| matches!(n.el.widget, Widget::Carousel { .. })).unwrap()
+    }
+
+    #[test]
+    fn places_follow_the_shelf_table() {
+        let p = crate::widgets::Places::shelf();
+        assert_eq!(p.place(0.0), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(p.place(1.0), [0.98, 0.74, -24.0, 0.62]);
+        assert_eq!(p.place(-2.0), [-1.59, 0.56, 34.0, 0.26]);
+        assert_eq!(p.place(3.0), p.place(7.0));
+        let half = p.place(0.5);
+        assert!((half[0] - 0.49).abs() < 1e-5 && (half[2] + 12.0).abs() < 1e-5);
+        let late = p.place(-2.5);
+        assert!((late[0] + 1.795).abs() < 1e-5 && (late[3] - 0.13).abs() < 1e-5);
+    }
+
+    #[test]
+    fn far_cards_are_hidden_and_drawn_first() {
+        let order: Vec<usize> = visible_cards(0.0, 8, true).iter().map(|v| v.0).collect();
+        assert_eq!(order.len(), 5);
+        assert_eq!(*order.last().unwrap(), 0, "the front card is drawn last");
+        assert!(order[..2].contains(&2) && order[..2].contains(&6), "{order:?}");
+        let straight: Vec<usize> = visible_cards(0.0, 8, false).iter().map(|v| v.0).collect();
+        assert_eq!(straight, [2, 1, 0]);
+        assert!(visible_cards(0.0, 8, false).iter().all(|v| v.1.abs() < 2.95));
+    }
+
+    #[test]
+    fn left_and_right_turn_a_focused_carousel() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        rt.validate_focus(&l, 0.0);
+        assert_eq!(
+            l.index_of(rt.focus.unwrap()),
+            Some(carousel_node(&l)),
+            "the carousel takes the focus, not its cards"
+        );
+        assert_eq!(rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0), [Msg::Tab(1)]);
+        let wrapped = shelf_page(7, 8, None);
+        let l = lay(&wrapped, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        assert_eq!(rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0), [Msg::Tab(0)]);
+        let end = shelf_page(2, 3, None);
+        let l = lay(&end, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        assert!(rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0).is_empty(), "three cards do not wrap");
+        assert!(rt.carousels.values().all(|t| t.swing.velocity < 0.0), "the front card swings instead");
+        let tabs: Element<Msg> =
+            shelled(crate::shell::page("t").tabs(vec!["a".into(), "b".into()], 0, Msg::Tab).into());
+        let l = lay(&tabs, 960.0, 720.0);
+        assert!(l.focusable().is_empty(), "tabs still do not take the focus");
+    }
+
+    #[test]
+    fn the_front_card_answers_the_buttons_and_the_hints() {
+        let theme = Theme::default();
+        let el = shelf_page(3, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        assert_eq!(
+            rt.process(&l, &input(&[Action::Activate, Action::Secondary]), &theme, 0.0),
+            [Msg::Press(3), Msg::Press(103)]
+        );
+        let hints: Vec<(Glyph, String)> = rt.hints(&l, &Strings::EN).into_iter().map(|h| (h.glyph, h.label)).collect();
+        assert!(hints.contains(&(Glyph::Secondary, "Options".into())), "{hints:?}");
+        assert!(hints.contains(&(Glyph::Adjust, "Browse".into())), "{hints:?}");
+        assert!(hints.contains(&(Glyph::Activate, "Open".into())), "{hints:?}");
+        assert!(hints.contains(&(Glyph::Back, "Back".into())), "{hints:?}");
+    }
+
+    #[test]
+    fn clicks_and_drags_turn_a_carousel() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let c = carousel_node(&l);
+        let r = l.nodes[c].rect;
+        let sh = shelf(&l, c).unwrap();
+        let mut rt = Runtime::new();
+        assert_eq!(rt.process(&l, &click(r.cx(), r.cy()), &theme, 0.0), [Msg::Press(0)], "the front card opens");
+        let side = r.cx() + 0.98 * sh.card.0 * sh.s;
+        assert_eq!(rt.process(&l, &click(side, r.cy()), &theme, 0.0), [Msg::Tab(1)], "a side card is chosen");
+        let mut rt = Runtime::new();
+        let unit = 0.98 * sh.card.0 * sh.s;
+        let x0 = r.cx();
+        let drag = Input {
+            pointer: vec![
+                Pointer::Down { id: 0, x: x0, y: r.cy() },
+                Pointer::Move { id: 0, x: x0 - unit, y: r.cy() },
+                Pointer::Move { id: 0, x: x0 - unit * 2.0, y: r.cy() },
+                Pointer::Up { id: 0, x: x0 - unit * 2.0, y: r.cy() },
+            ],
+            ..Input::default()
+        };
+        // The moves have no time between them, so no fling: it stops where it was let go.
+        assert_eq!(rt.process(&l, &drag, &theme, 0.0), [Msg::Tab(2)]);
+    }
+
+    #[test]
+    fn a_carousel_shrinks_to_its_room_and_centers_when_there_is_more() {
+        use crate::element::{Justify, Size};
+        let body = |h: f32| -> Element<Msg> {
+            column([
+                carousel(
+                    0,
+                    (0..3).map(|i| tile(format!("{i}"), crate::theme::rgb(0)).on_press(Msg::Press(i))).collect(),
+                    Msg::Tab,
+                ),
+                spacer().height(Size::Fixed(102.0 - 12.0)),
+            ])
+            .gap(12.0)
+            .justify(Justify::Center)
+            .width(Size::Fixed(960.0))
+            .height(Size::Fixed(h))
+        };
+        let short = body(470.0);
+        let l = lay(&short, 960.0, 470.0);
+        let c = carousel_node(&l);
+        assert!((l.nodes[c].rect.h - 368.0).abs() < 0.01);
+        assert!((shelf(&l, c).unwrap().s - 0.92).abs() < 1e-4);
+        let tall = body(1030.0);
+        let l = lay(&tall, 960.0, 1030.0);
+        let c = carousel_node(&l);
+        assert_eq!(l.nodes[c].rect.h, 400.0);
+        assert!((l.nodes[c].rect.y - (1030.0 - 502.0) / 2.0).abs() < 0.01, "{:?}", l.nodes[c].rect);
+    }
+
+    #[test]
+    fn a_settled_carousel_stops_asking_for_frames() {
+        let theme = Theme::default();
+        let el = shelf_page(0, 8, None);
+        let l = lay(&el, 960.0, 720.0);
+        let mut rt = Runtime::new();
+        rt.process(&l, &input(&[Action::Move(Dir::Right)]), &theme, 0.0);
+        let turned = shelf_page(1, 8, None);
+        let l = lay(&turned, 960.0, 720.0);
+        assert!(rt.step(&l, &theme, 0.016, 0.016));
+        let mut t = 0.016;
+        while t < 3.0 && rt.step(&l, &theme, t, 0.016) {
+            t += 0.016;
+        }
+        assert!(t < 3.0, "still moving after 3 s");
+        assert_eq!(rt.carousels.values().next().unwrap().pos.value, 1.0);
     }
 }

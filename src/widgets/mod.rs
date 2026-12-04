@@ -160,6 +160,55 @@ pub fn image<M>(src: impl Into<crate::images::ImageSource>) -> Element<M> {
         .fill_width()
 }
 
+/// A carousel is this many times as tall as its cards: room for the focus
+/// ring and the shadow.
+pub const CAROUSEL_ROOM: f32 = 1.25;
+
+/// Where a carousel's cards go: for the cards 0, 1, 2 and 3 places from the
+/// front, their offset (in card widths), scale, turn (degrees) and opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Places(pub [[f32; 4]; 4]);
+
+impl Places {
+    /// My Pocket Library's shelf.
+    pub const fn shelf() -> Places {
+        Places([[0.0, 1.0, 0.0, 1.0], [0.98, 0.74, 24.0, 0.62], [1.59, 0.56, 34.0, 0.26], [2.0, 0.5, 40.0, 0.0]])
+    }
+
+    /// The place `d` cards from the front (fractional while turning), between
+    /// the rows; beyond 3 it is the last row. Cards to the right are offset
+    /// right and turned toward the middle, cards to the left mirror them.
+    pub fn place(&self, d: f32) -> [f32; 4] {
+        let a = d.abs().min(3.0);
+        let i = (a.floor() as usize).min(2);
+        let f = a - i as f32;
+        let (p, q) = (self.0[i], self.0[i + 1]);
+        let lerp = |k: usize| p[k] + (q[k] - p[k]) * f;
+        let side = if d < 0.0 { -1.0 } else { 1.0 };
+        [lerp(0) * side, lerp(1), -lerp(2) * side, lerp(3)]
+    }
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Places::shelf()
+    }
+}
+
+/// A row of `cards` turning in 3D, `selected` at the front facing the
+/// screen, the others turned and smaller at the sides, as on My Pocket
+/// Library's shelf. Left and right turn it and send `on_select` with the new
+/// front card, which the app keeps, as with [`tabs`]. The cards are ordinary
+/// elements: A, X, Y and Start act on the front card's handlers, and the hint
+/// bar shows them.
+pub fn carousel<M>(selected: usize, cards: Vec<Element<M>>, on_select: impl Fn(usize) -> M + 'static) -> Element<M> {
+    let card = (240.0, 320.0);
+    let mut el = Element::container(Container::Stack, cards);
+    el.widget = Widget::Carousel { selected, card, wraps: None, places: Places::shelf() };
+    el.on.select = Some(Rc::new(on_select));
+    el.fill_width().fill_height().max_height(card.1 * CAROUSEL_ROOM)
+}
+
 /// A color sample with its name and value.
 pub fn swatch<M>(color: Color, label: impl Into<String>, detail: impl Into<String>) -> Element<M> {
     Element::new(Widget::Swatch { color, label: label.into(), detail: detail.into() }).fill_width()
@@ -301,6 +350,7 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
         | Widget::Scrim
         | Widget::TabBar
         | Widget::SegmentBar
+        | Widget::Carousel { .. }
         | Widget::StatusBar
         | Widget::HintBar
         | Widget::Custom(_) => (0.0, 0.0),

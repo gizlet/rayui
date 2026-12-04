@@ -257,7 +257,7 @@ pub fn run<A: App>(app: A) {
     let mut seed = app.seed_text();
     let strings = Strings::current();
     seed.push(format!(
-        "{}{}{}{}{}{}{}{}{}0123456789:%×←→•…",
+        "{}{}{}{}{}{}{}{}{}{}0123456789:%×←→•…+",
         strings.select,
         strings.back,
         strings.change,
@@ -266,7 +266,8 @@ pub fn run<A: App>(app: A) {
         strings.ok,
         strings.space,
         strings.done,
-        strings.delete
+        strings.delete,
+        strings.browse
     ));
     let fonts = Fonts::new(seed.iter().map(String::as_str));
     let theme = app.theme();
@@ -396,6 +397,7 @@ impl<A: App> Runner<A> {
         }
         self.rt.draw(&mut self.painter, &l, &self.status, &hints, self.controls.swap_ab, now);
         self.painter.images.end_frame();
+        self.painter.end_targets();
         unsafe { ffi::EndDrawing() };
         if let Some(path) = shot {
             save_screen(&path);
