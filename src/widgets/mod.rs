@@ -3,7 +3,7 @@
 
 mod draw;
 
-pub(crate) use draw::{draw, DrawCx};
+pub(crate) use draw::{draw, key_bg, key_face, DrawCx};
 
 use crate::element::{Axis, Badge, ButtonStyle, Container, Element, KeyFace, Trailing, Widget};
 use crate::geom::Insets;

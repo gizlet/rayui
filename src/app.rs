@@ -204,6 +204,84 @@ impl Script {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
+#[derive(Default)]
+struct Profile {
+    since: Option<std::time::Instant>,
+    drawn: u32,
+    idle: u32,
+    ctrl_sum: f64,
+    ctrl_max: f64,
+    lay_sum: f64,
+    lay_max: f64,
+    draw_sum: f64,
+    draw_max: f64,
+    work_sum: f64,
+    work_max: f64,
+    frame_sum: f64,
+    frame_max: f64,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+impl Profile {
+    fn record(&mut self, drew: bool, t: FrameTiming, frame: f64) {
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        if drew {
+            self.drawn += 1;
+            self.ctrl_sum += t.ctrl;
+            self.ctrl_max = self.ctrl_max.max(t.ctrl);
+            self.lay_sum += t.lay;
+            self.lay_max = self.lay_max.max(t.lay);
+            self.draw_sum += t.draw;
+            self.draw_max = self.draw_max.max(t.draw);
+            self.work_sum += t.work;
+            self.work_max = self.work_max.max(t.work);
+            self.frame_sum += frame;
+            self.frame_max = self.frame_max.max(frame);
+        } else {
+            self.idle += 1;
+        }
+        if since.elapsed().as_secs_f64() >= 3.0 {
+            self.flush(1);
+        }
+    }
+
+    fn flush(&mut self, min_drawn: u32) {
+        if self.drawn < min_drawn && self.idle == 0 {
+            return;
+        }
+        let n = self.drawn.max(1) as f64;
+        let frame_avg = self.frame_sum / n * 1000.0;
+        let fps = if self.drawn > 0 && frame_avg > 0.0 { 1000.0 / frame_avg } else { 0.0 };
+        eprintln!(
+            "profile: {} drawn, {} idle; work {:.2} ms avg ({:.2} worst) [ctrl {:.2}/{:.2}, lay {:.2}/{:.2}, draw {:.2}/{:.2}]; frame {:.2} ms avg ({:.2} worst, {:.1} fps)",
+            self.drawn,
+            self.idle,
+            self.work_sum / n * 1000.0,
+            self.work_max * 1000.0,
+            self.ctrl_sum / n * 1000.0,
+            self.ctrl_max * 1000.0,
+            self.lay_sum / n * 1000.0,
+            self.lay_max * 1000.0,
+            self.draw_sum / n * 1000.0,
+            self.draw_max * 1000.0,
+            frame_avg,
+            self.frame_max * 1000.0,
+            fps,
+        );
+        *self = Profile { since: Some(std::time::Instant::now()), ..Profile::default() };
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+#[derive(Clone, Copy, Default)]
+struct FrameTiming {
+    ctrl: f64,
+    lay: f64,
+    draw: f64,
+    work: f64,
+}
+
 struct Runner<A: App> {
     app: A,
     rt: Runtime,
@@ -219,6 +297,8 @@ struct Runner<A: App> {
     active_at: f64,
     text_mode: bool,
     quit: bool,
+    #[cfg(not(target_os = "emscripten"))]
+    timing: FrameTiming,
 }
 
 /// Opens the window and runs `app` until it quits or the window closes.
@@ -287,6 +367,8 @@ pub fn run<A: App>(app: A) {
         active_at: now,
         text_mode: false,
         quit: false,
+        #[cfg(not(target_os = "emscripten"))]
+        timing: FrameTiming::default(),
     };
     #[cfg(target_os = "emscripten")]
     {
@@ -294,15 +376,37 @@ pub fn run<A: App>(app: A) {
     }
     #[cfg(not(target_os = "emscripten"))]
     {
+        // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
+        // whenever scissor or texture switches flush a batch mid-frame.
+        let mut device_batch = KMS.then(|| Box::new(unsafe { ffi::rlLoadRenderBatch(24, 4096) }));
+        if let Some(batch) = &mut device_batch {
+            unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
+        }
         let mut runner = runner;
+        let profiling = std::env::var("RAYUI_PROFILE").is_ok_and(|v| v == "1");
+        let mut profile = Profile::default();
         while !runner.quit && !unsafe { ffi::WindowShouldClose() } {
-            if !runner.frame() {
+            let start = std::time::Instant::now();
+            let drew = runner.frame();
+            if profiling {
+                profile.record(drew, runner.timing, start.elapsed().as_secs_f64());
+            }
+            if !drew {
                 unsafe { ffi::PollInputEvents() };
                 std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / FPS as f64));
             }
         }
+        if profiling {
+            profile.flush(5);
+        }
         drop(runner);
-        unsafe { ffi::CloseWindow() };
+        unsafe {
+            if let Some(batch) = device_batch {
+                ffi::rlSetRenderBatchActive(std::ptr::null_mut());
+                ffi::rlUnloadRenderBatch(*batch);
+            }
+            ffi::CloseWindow();
+        }
     }
 }
 
@@ -336,6 +440,8 @@ impl<A: App> Runner<A> {
                 self.drawn_at = None;
             }
         }
+        #[cfg(not(target_os = "emscripten"))]
+        let t_ctrl = unsafe { ffi::GetTime() };
         let mut cx = Cx { now, strings: self.strings, quit: false, sounds: Vec::new() };
         let ticked = self.app.tick(&mut cx);
         let pictures = self.painter.images.poll(now);
@@ -344,25 +450,29 @@ impl<A: App> Runner<A> {
         set_viewport(screen.w, screen.h);
         let mut el = self.app.view();
         apply_density(&mut el, &theme);
-        let msgs = {
+        // Reuse the first layout when no messages changed the view.
+        let l = {
             let rt = &self.rt;
             let offset = |id| rt.offset(id);
             let mut lcx = LayoutCx { theme: &theme, measure: &mut self.painter, offset: &offset };
-            let l = layout(&el, screen, &mut lcx);
-            self.rt.process(&l, &input, &theme, now)
+            layout(&el, screen, &mut lcx)
         };
+        let msgs = self.rt.process(&l, &input, &theme, now);
         let changed = !msgs.is_empty();
-        for m in msgs {
-            self.app.update(m, &mut cx);
-        }
-        if changed {
+        let l = if changed {
+            drop(l);
+            for m in msgs {
+                self.app.update(m, &mut cx);
+            }
             el = self.app.view();
             apply_density(&mut el, &theme);
-        }
-        let rt = &self.rt;
-        let offset = |id| rt.offset(id);
-        let mut lcx = LayoutCx { theme: &theme, measure: &mut self.painter, offset: &offset };
-        let l = layout(&el, screen, &mut lcx);
+            let rt = &self.rt;
+            let offset = |id| rt.offset(id);
+            let mut lcx = LayoutCx { theme: &theme, measure: &mut self.painter, offset: &offset };
+            layout(&el, screen, &mut lcx)
+        } else {
+            l
+        };
         self.rt.validate_focus(&l, now);
         let moving = self.rt.step(&l, &theme, now, dt);
         self.text_mode = self.rt.text_mode(&l);
@@ -391,6 +501,11 @@ impl<A: App> Runner<A> {
         self.drawn_at = Some(now);
         self.painter.time = now;
         let hints = self.rt.hints(&l, &self.strings);
+        #[cfg(not(target_os = "emscripten"))]
+        let t_draw = unsafe { ffi::GetTime() };
+        // Paint off-screen carousel targets ahead of BeginDrawing() so tile-based
+        // GPUs (Panfrost) do not split the main render pass mid-frame.
+        self.rt.prepare_targets(&mut self.painter, &l, &self.status, &hints, self.controls.swap_ab, now);
         unsafe {
             ffi::BeginDrawing();
             ffi::ClearBackground(theme.colors.background_bottom);
@@ -398,6 +513,12 @@ impl<A: App> Runner<A> {
         self.rt.draw(&mut self.painter, &l, &self.status, &hints, self.controls.swap_ab, now);
         self.painter.images.end_frame();
         self.painter.end_targets();
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let t_end = unsafe { ffi::GetTime() };
+            self.timing =
+                FrameTiming { ctrl: t_ctrl - now, lay: t_draw - t_ctrl, draw: t_end - t_draw, work: t_end - now };
+        }
         unsafe { ffi::EndDrawing() };
         if let Some(path) = shot {
             save_screen(&path);

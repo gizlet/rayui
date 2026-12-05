@@ -581,7 +581,16 @@ impl App for Gallery {
     }
 
     fn seed_text(&self) -> Vec<String> {
-        LANGUAGES.iter().map(|s| s.to_string()).chain(["你好，Gizlet！こんにちは★".to_string()]).collect()
+        LANGUAGES
+            .iter()
+            .map(|s| s.to_string())
+            .chain([
+                "你好，Gizlet！こんにちは★".to_string(),
+                "Typography · 字体 · 保存 · 已保存".to_string(),
+                "这段中文没有空格会在窄栏内自动换行，换到下一行也能读完整。".to_string(),
+                PHOSPHOR.iter().collect(),
+            ])
+            .collect()
     }
 
     fn tick(&mut self, cx: &mut Cx) -> bool {

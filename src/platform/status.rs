@@ -69,7 +69,7 @@ fn local_time() -> Option<(u8, u8)> {
 }
 
 #[cfg(target_os = "linux")]
-fn battery() -> Option<Battery> {
+fn read_battery_sysfs() -> Option<Battery> {
     let dir = std::fs::read_dir("/sys/class/power_supply").ok()?;
     for entry in dir.flatten() {
         let p = entry.path();
@@ -82,6 +82,36 @@ fn battery() -> Option<Battery> {
         return Some(Battery { percent: percent.min(100), charging });
     }
     None
+}
+
+/// Polls `/sys/class/power_supply` on a background thread so PMIC I2C reads
+/// (~30–40 ms on RK3326 handhelds) never stall the render loop. Pre-reads once
+/// on initialization so the status bar shows the battery on the first frame
+/// instead of triggering a delayed font-atlas rebuild five seconds in.
+#[cfg(target_os = "linux")]
+fn battery() -> Option<Battery> {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<&'static AtomicU16> = OnceLock::new();
+    let encode = |b: Option<Battery>| match b {
+        None => 0u16,
+        Some(b) => 1 | ((b.charging as u16) << 1) | ((b.percent.min(100) as u16) << 2),
+    };
+    let slot = *CACHE.get_or_init(|| {
+        let initial = encode(read_battery_sysfs());
+        let cell: &'static AtomicU16 = Box::leak(Box::new(AtomicU16::new(initial)));
+        let _ = std::thread::Builder::new().name("rayui-battery".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            cell.store(encode(read_battery_sysfs()), Ordering::Relaxed);
+        });
+        cell
+    });
+    let raw = slot.load(Ordering::Relaxed);
+    if raw == 0 {
+        None
+    } else {
+        Some(Battery { percent: ((raw >> 2) & 0x7f) as u8, charging: (raw & 2) != 0 })
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

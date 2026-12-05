@@ -544,9 +544,8 @@ fn tab(p: &mut Painter, r: Rect, label: &str, on: f32, s: &States) {
     p.text_center(&l, r.cx(), r.cy(), st.size, st.weight, disabled(p, col, s));
 }
 
-fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+fn key_colors(p: &Painter, face: &KeyFace, accent: bool, active: bool, s: &States) -> (Color, Color) {
     let c = p.colors();
-    let radius = p.theme.shape.medium - 2.0;
     let bg = if s.focused {
         p.focus_color()
     } else if accent {
@@ -565,8 +564,19 @@ fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: 
     } else {
         c.on_surface
     };
+    (bg, fg)
+}
+
+pub(crate) fn key_bg(p: &Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    let c = p.colors();
+    let radius = p.theme.shape.medium - 2.0;
+    let (bg, _) = key_colors(p, face, accent, active, s);
     p.rect(r.x, r.y, r.w, r.h, radius, bg);
     state_layer(p, r, radius, c.on_surface, s);
+}
+
+pub(crate) fn key_face(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    let (bg, fg) = key_colors(p, face, accent, active, s);
     match face {
         KeyFace::Text(t) => {
             let size = if t.chars().count() == 1 { 28.0 } else { 22.0 };
@@ -575,6 +585,11 @@ fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: 
         }
         KeyFace::Icon(i) => i.draw(p, r.cx(), r.cy(), 28.0, fg, bg),
     }
+}
+
+fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    key_bg(p, r, face, accent, active, s);
+    key_face(p, r, face, accent, active, s);
 }
 
 fn status_bar(p: &mut Painter, r: Rect, status: &Status) {

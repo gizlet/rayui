@@ -258,6 +258,9 @@ pub fn storage(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
 
 /// A five-pointed star with softly rounded tips.
 pub fn star(p: &Painter, cx: f32, cy: f32, radius: f32, color: Color) {
+    if p.star(cx, cy, radius, color) {
+        return;
+    }
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
     let inner = radius * 0.5;
     let round = radius * 0.16;
