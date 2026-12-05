@@ -1510,20 +1510,22 @@ impl Runtime {
                 continue;
             }
             // Skip Normal-layer elements completely hidden behind a settled opaque modal sheet.
-            if !occluders.is_empty() && n.el.layer == Layer::Normal && !matches!(n.el.widget, Widget::Background) {
-                let bounds = n.rect.grow(16.0).intersect(&n.clip.grow(16.0));
-                if !bounds.is_empty() {
-                    if n.end == i + 1 {
-                        if occluders.iter().any(|&(modal_idx, _, oq)| i < modal_idx && rect_contains(&oq, &bounds)) {
+            if !occluders.is_empty() && n.el.layer == Layer::Normal {
+                if n.end == i + 1 {
+                    if let Some(pad) = widget_paint_margin(&n.el.widget, &theme) {
+                        let bounds = n.rect.grow(pad).intersect(&n.clip);
+                        if !bounds.is_empty()
+                            && occluders.iter().any(|&(modal_idx, _, oq)| i < modal_idx && rect_contains(&oq, &bounds))
+                        {
                             i += 1;
                             continue;
                         }
-                    } else if occluders.iter().any(|&(modal_idx, _, oq)| {
-                        n.end <= modal_idx && rect_contains(&oq, &bounds) && rect_contains(&oq, &n.clip)
-                    }) {
-                        i = n.end;
-                        continue;
                     }
+                } else if n.clip != screen
+                    && occluders.iter().any(|&(modal_idx, _, oq)| n.end <= modal_idx && rect_contains(&oq, &n.clip))
+                {
+                    i = n.end;
+                    continue;
                 }
             }
             if n.el.appear || n.el.layer == Layer::Toast {
@@ -1674,6 +1676,19 @@ fn scrim_cutout(occluders: &[(usize, usize, Rect)], scrim_idx: usize, scrim_rect
         .filter(|&&(_, surface_idx, oq)| surface_idx > scrim_idx && rect_contains(&scrim_rect, &oq))
         .map(|&(_, _, oq)| oq)
         .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
+/// Conservative logical margin that a leaf widget's painted output (shadows,
+/// focus ring, badges) may extend past its layout rect, or `None` when the
+/// widget must never be occlusion-culled.
+fn widget_paint_margin(w: &Widget, theme: &Theme) -> Option<f32> {
+    match w {
+        Widget::Background | Widget::Custom(_) => None,
+        Widget::Surface { elevation, .. } => Some((theme.elevation.level(*elevation).spread * 1.35 + 2.0).max(16.0)),
+        Widget::Tile { .. } => Some(24.0),
+        Widget::Toast(_) => Some(22.0),
+        _ => Some(16.0),
+    }
 }
 
 fn theme_ease(t: f32) -> f32 {
@@ -2775,5 +2790,16 @@ mod tests {
         let l2 = lay(&page2, 960.0, 720.0);
         rt.step(&l2, &theme, 0.0, 0.016);
         assert!(rt.modal_occluders(&l2, l2.nodes[0].rect, &theme, 5.0).is_empty());
+
+        let lv3 = Widget::Surface {
+            color: None,
+            role: crate::theme::Role::Surface,
+            radius: 28.0,
+            elevation: 3,
+            border: false,
+        };
+        let lv3_margin = widget_paint_margin(&lv3, &theme).unwrap();
+        assert!(lv3_margin >= theme.elevation.level(3).spread * 1.35, "covers level-3 shadow reach");
+        assert_eq!(widget_paint_margin(&Widget::Custom(std::rc::Rc::new(|_, _, _| {})), &theme), None);
     }
 }

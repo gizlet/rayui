@@ -56,8 +56,9 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::Surface { color, role, radius, elevation, border } => {
             let sh = p.theme.elevation.level(*elevation);
-            p.shadow(r.x, r.y, r.w, r.h, *radius, sh.spread, sh.strength);
-            p.rect(r.x, r.y, r.w, r.h, *radius, color.unwrap_or(c.role(*role)));
+            let fill = color.unwrap_or(c.role(*role));
+            p.shadow_under_opaque(r.x, r.y, r.w, r.h, *radius, sh.spread, sh.strength, fill.a == 255);
+            p.rect(r.x, r.y, r.w, r.h, *radius, fill);
             if *border {
                 p.outline(r.x, r.y, r.w, r.h, *radius, 1.5, alpha(c.outline, 0.8));
             }
@@ -489,8 +490,9 @@ fn tile(
     if s.focused {
         p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
     }
-    p.shadow(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7);
-    p.rect(r.x, r.y, r.w, r.h, radius, if s.hovered || s.focused { c.surface_variant } else { c.surface });
+    let fill = if s.hovered || s.focused { c.surface_variant } else { c.surface };
+    p.shadow_under_opaque(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7, fill.a == 255);
+    p.rect(r.x, r.y, r.w, r.h, radius, fill);
     let art_h = super::tile_art_height(&p.theme, r.h, subtitle.is_some());
     if let Some(tex) = cover {
         p.texture(tex, r.x, r.y, r.w, art_h, disabled(p, rgb(0xffffff), s));

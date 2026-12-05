@@ -638,6 +638,28 @@ impl Painter {
 
     /// A soft drop shadow from a single 9-slice blurred atlas texture.
     pub fn shadow(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: f32, strength: f32) {
+        self.shadow_inner(x, y, w, h, radius, spread, strength, false);
+    }
+
+    /// Like [`Painter::shadow`], omitting the center quad when `opaque_cover`
+    /// guarantees an opaque fill will immediately cover the interior.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_under_opaque(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        spread: f32,
+        strength: f32,
+        opaque_cover: bool,
+    ) {
+        self.shadow_inner(x, y, w, h, radius, spread, strength, opaque_cover && self.opacity >= 0.99);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_inner(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: f32, strength: f32, skip_center: bool) {
         if spread <= 0.0 || strength <= 0.0 || w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -647,7 +669,6 @@ impl Painter {
         }
         let r = self.rec(x - spread, y - spread + spread * 0.35, w + spread * 2.0, h + spread * 2.0);
         let corner = ((radius + spread) * self.scale).min(r.width * 0.5).min(r.height * 0.5);
-        let skip_center = self.opacity >= 0.99;
         if self
             .with_atlas(|atlas| {
                 let xs = [r.x, r.x + corner, r.x + r.width - corner, r.x + r.width];
