@@ -311,9 +311,10 @@ pub struct Painter {
     pub origin: (f32, f32),
     /// Active clip rectangles in logical units, innermost last.
     clips: Vec<crate::geom::Rect>,
-    /// Off-screen pictures by `(owner, key)`, those used this frame, and active owners.
+    /// Off-screen pictures by `(owner, key)`, those used/prepared this frame, and active owners.
     targets: HashMap<(u64, u64), Target>,
     targets_used: HashSet<(u64, u64)>,
+    targets_prepared: HashSet<(u64, u64)>,
     targets_owners: HashSet<u64>,
     widths: HashMap<(u32, Weight), HashMap<String, f32>>,
     widths_count: usize,
@@ -355,6 +356,7 @@ impl Painter {
             clips: Vec::new(),
             targets: HashMap::new(),
             targets_used: HashSet::new(),
+            targets_prepared: HashSet::new(),
             targets_owners: HashSet::new(),
             widths: HashMap::new(),
             widths_count: 0,
@@ -403,6 +405,7 @@ impl Painter {
 
     /// Call before each frame: rebuilds font atlases that lack characters seen since.
     pub fn begin_frame(&mut self) {
+        self.targets_prepared.clear();
         if self.fonts.rebuild_if_needed() {
             self.clear_widths();
         }
@@ -1169,9 +1172,21 @@ impl Painter {
         tex
     }
 
-    /// Returns a previously prepared picture for `key`, if present.
-    pub(crate) fn cached_target(&self, key: (u64, u64)) -> Option<ffi::Texture2D> {
-        self.targets.get(&key).map(|t| t.rt.texture)
+    /// Marks `key` as already validated and painted for the current frame by
+    /// `Runtime::prepare_targets`.
+    pub(crate) fn mark_target_prepared(&mut self, key: (u64, u64)) {
+        self.targets_prepared.insert(key);
+    }
+
+    /// Consumes a picture prepared for `key` earlier in the current frame.
+    /// Returns `None` if `prepare_targets` did not run for this frame so
+    /// direct callers of `Runtime::draw` still validate and repaint on demand.
+    pub(crate) fn take_prepared_target(&mut self, key: (u64, u64)) -> Option<ffi::Texture2D> {
+        if self.targets_prepared.remove(&key) {
+            self.targets.get(&key).map(|t| t.rt.texture)
+        } else {
+            None
+        }
     }
 
     /// Marks `owner` as active this frame so its cached pictures survive turns
@@ -1184,6 +1199,7 @@ impl Painter {
     /// up to 16 cached pictures per active owner that opted into retention).
     pub fn end_targets(&mut self) {
         let used = std::mem::take(&mut self.targets_used);
+        self.targets_prepared.clear();
         let owners = std::mem::take(&mut self.targets_owners);
         self.targets.retain(|k, _| used.contains(k) || owners.contains(&k.0));
         // Cap retained off-screen targets per owner so huge carousels stay bounded.

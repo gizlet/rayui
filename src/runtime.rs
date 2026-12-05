@@ -1114,6 +1114,7 @@ impl Runtime {
         for &(k, _) in &shown {
             let Some(&root) = cards.get(k) else { continue };
             self.paint_carousel_card(p, layout, node.id, root, tw, th, px, carousel_disabled, status, hints, swap_ab);
+            p.mark_target_prepared((node.id, layout.nodes[root].id));
         }
     }
 
@@ -1310,43 +1311,70 @@ impl Runtime {
         Some(h.finish())
     }
 
-    /// Finds the strictly opaque inner rectangle of a settled `Layer::Modal`
-    /// surface, if any, so hidden `Layer::Normal` widgets and the covered part
-    /// of `Widget::Scrim` can be skipped with zero visual difference.
-    fn modal_occluder<M>(&self, layout: &Layout<M>, screen: Rect, theme: &Theme, now: f64) -> Option<(usize, Rect)> {
-        let modal_idx = layout.nodes.iter().position(|n| n.el.layer == Layer::Modal)?;
-        let modal = &layout.nodes[modal_idx];
-        if modal.el.appear {
-            let (fade, slide) = self.appearance(layout, modal_idx, theme, now)?;
-            if fade < 0.999 || slide.abs() > 0.01 {
-                return None;
-            }
-        }
-        let mut best: Option<Rect> = None;
-        for n in &layout.nodes[modal_idx..modal.end] {
-            if n.clip != screen {
+    /// Finds the strictly opaque inner rectangle of each settled `Layer::Modal`
+    /// surface as `(modal_idx, surface_idx, rect)`, so hidden `Layer::Normal`
+    /// widgets and the covered part of any earlier `Widget::Scrim` can be skipped
+    /// with zero visual difference.
+    fn modal_occluders<M>(
+        &self,
+        layout: &Layout<M>,
+        screen: Rect,
+        theme: &Theme,
+        now: f64,
+    ) -> Vec<(usize, usize, Rect)> {
+        let mut out = Vec::new();
+        for (modal_idx, modal) in layout.nodes.iter().enumerate() {
+            if modal.el.layer != Layer::Modal {
                 continue;
             }
-            if let Widget::Surface { color, role, radius, .. } = &n.el.widget {
-                let col = color.unwrap_or(theme.colors.role(*role));
-                if col.a < 255 {
+            let mut best: Option<(usize, Rect)> = None;
+            let mut s_idx = modal_idx;
+            while s_idx < modal.end {
+                let n = &layout.nodes[s_idx];
+                if s_idx > modal_idx && n.el.layer == Layer::Modal {
+                    s_idx = n.end;
                     continue;
                 }
-                let r = n.rect;
-                let top_inset = radius.max(1.0);
-                let bot_inset = if r.bottom() >= screen.bottom() - 0.5 { 0.0 } else { radius.max(1.0) };
-                let inner =
-                    Rect::new(r.x + 1.0, r.y + top_inset, (r.w - 2.0).max(0.0), (r.h - top_inset - bot_inset).max(0.0))
-                        .intersect(&screen);
-                if inner.w > 16.0 && inner.h > 16.0 {
-                    let area = inner.w * inner.h;
-                    if best.is_none_or(|b| area > b.w * b.h) {
-                        best = Some(inner);
+                if n.clip == screen {
+                    if let Widget::Surface { color, role, radius, .. } = &n.el.widget {
+                        let col = color.unwrap_or(theme.colors.role(*role));
+                        let settled = col.a == 255
+                            && layout.ancestry(s_idx).all(|a| {
+                                let anc = &layout.nodes[a];
+                                if anc.el.appear || anc.el.layer == Layer::Toast {
+                                    self.appearance(layout, a, theme, now)
+                                        .is_some_and(|(fade, slide)| fade >= 0.999 && slide.abs() <= 0.01)
+                                } else {
+                                    true
+                                }
+                            });
+                        if settled {
+                            let r = n.rect;
+                            let top_inset = radius.max(1.0);
+                            let bot_inset = if r.bottom() >= screen.bottom() - 0.5 { 0.0 } else { radius.max(1.0) };
+                            let inner = Rect::new(
+                                r.x + 1.0,
+                                r.y + top_inset,
+                                (r.w - 2.0).max(0.0),
+                                (r.h - top_inset - bot_inset).max(0.0),
+                            )
+                            .intersect(&screen);
+                            if inner.w > 16.0 && inner.h > 16.0 {
+                                let area = inner.w * inner.h;
+                                if best.is_none_or(|(_, b)| area > b.w * b.h) {
+                                    best = Some((s_idx, inner));
+                                }
+                            }
+                        }
                     }
                 }
+                s_idx += 1;
+            }
+            if let Some((surface_idx, r)) = best {
+                out.push((modal_idx, surface_idx, r));
             }
         }
-        best.map(|r| (modal_idx, r))
+        out
     }
 
     /// Draws the tree: each node over its parent, the focused node over its
@@ -1362,7 +1390,7 @@ impl Runtime {
     ) {
         let screen = layout.nodes.first().map_or(Rect::ZERO, |n| n.rect);
         let theme = p.theme;
-        let occluder = self.modal_occluder(layout, screen, &theme, now);
+        let occluders = self.modal_occluders(layout, screen, &theme, now);
         // (subtree end, opacity and origin to restore)
         let mut restore: Vec<(usize, f32, (f32, f32))> = Vec::new();
         let mut disabled_until: Option<usize> = None;
@@ -1447,17 +1475,15 @@ impl Runtime {
                     return;
                 }
                 if matches!(n.el.widget, Widget::Scrim) {
-                    if let Some((modal_idx, oq)) = occluder {
-                        if k >= modal_idx && rect_contains(&n.rect, &oq) {
-                            let c = p.colors().scrim;
-                            let r = n.rect;
-                            // Four strips around the opaque modal sheet avoid blending covered pixels.
-                            p.rect(r.x, r.y, r.w, (oq.y - r.y).max(0.0), 0.0, c);
-                            p.rect(r.x, oq.bottom(), r.w, (r.bottom() - oq.bottom()).max(0.0), 0.0, c);
-                            p.rect(r.x, oq.y, (oq.x - r.x).max(0.0), oq.h, 0.0, c);
-                            p.rect(oq.right(), oq.y, (r.right() - oq.right()).max(0.0), oq.h, 0.0, c);
-                            return;
-                        }
+                    if let Some(oq) = scrim_cutout(&occluders, k, n.rect) {
+                        let c = p.colors().scrim;
+                        let r = n.rect;
+                        // Four strips around an opaque modal surface painted after this scrim.
+                        p.rect(r.x, r.y, r.w, (oq.y - r.y).max(0.0), 0.0, c);
+                        p.rect(r.x, oq.bottom(), r.w, (r.bottom() - oq.bottom()).max(0.0), 0.0, c);
+                        p.rect(r.x, oq.y, (oq.x - r.x).max(0.0), oq.h, 0.0, c);
+                        p.rect(oq.right(), oq.y, (r.right() - oq.right()).max(0.0), oq.h, 0.0, c);
+                        return;
                     }
                 }
                 let states = if container { States { focused: false, ..states } } else { states };
@@ -1489,17 +1515,19 @@ impl Runtime {
                 continue;
             }
             // Skip Normal-layer elements completely hidden behind a settled opaque modal sheet.
-            if let Some((modal_idx, oq)) = occluder {
-                if i < modal_idx && !matches!(n.el.widget, Widget::Background) {
-                    let bounds = n.rect.grow(16.0).intersect(&n.clip.grow(16.0));
-                    if !bounds.is_empty() && rect_contains(&oq, &bounds) {
-                        if n.end == i + 1 {
+            if !occluders.is_empty() && n.el.layer == Layer::Normal && !matches!(n.el.widget, Widget::Background) {
+                let bounds = n.rect.grow(16.0).intersect(&n.clip.grow(16.0));
+                if !bounds.is_empty() {
+                    if n.end == i + 1 {
+                        if occluders.iter().any(|&(modal_idx, _, oq)| i < modal_idx && rect_contains(&oq, &bounds)) {
                             i += 1;
                             continue;
-                        } else if rect_contains(&oq, &n.clip) {
-                            i = n.end;
-                            continue;
                         }
+                    } else if occluders.iter().any(|&(modal_idx, _, oq)| {
+                        n.end <= modal_idx && rect_contains(&oq, &bounds) && rect_contains(&oq, &n.clip)
+                    }) {
+                        i = n.end;
+                        continue;
                     }
                 }
             }
@@ -1579,7 +1607,7 @@ impl Runtime {
         for &(k, d) in &shown {
             let Some(&root) = cards.get(k) else { continue };
             let card_id = layout.nodes[root].id;
-            let tex = p.cached_target((node.id, card_id)).unwrap_or_else(|| {
+            let tex = p.take_prepared_target((node.id, card_id)).unwrap_or_else(|| {
                 self.paint_carousel_card(p, layout, node.id, root, tw, th, px, states.disabled, status, hints, swap_ab)
             });
             faces.push((tex, d));
@@ -1645,6 +1673,14 @@ fn rect_contains(outer: &Rect, inner: &Rect) -> bool {
     inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
 }
 
+fn scrim_cutout(occluders: &[(usize, usize, Rect)], scrim_idx: usize, scrim_rect: Rect) -> Option<Rect> {
+    occluders
+        .iter()
+        .filter(|&&(_, surface_idx, oq)| surface_idx > scrim_idx && rect_contains(&scrim_rect, &oq))
+        .map(|&(_, _, oq)| oq)
+        .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
 fn theme_ease(t: f32) -> f32 {
     crate::theme::Easing::Out.apply(t)
 }
@@ -1700,16 +1736,37 @@ fn hash_theme<H: std::hash::Hasher>(theme: &Theme, h: &mut H) {
         color_bits(c.scrim),
     ]
     .hash(h);
+    let t = theme.typography;
+    for style in [t.display, t.headline, t.title, t.body, t.body_strong, t.label, t.caption] {
+        (style.size.to_bits(), style.weight, style.line.to_bits()).hash(h);
+    }
     (
         theme.shape.small.to_bits(),
         theme.shape.medium.to_bits(),
         theme.shape.large.to_bits(),
         theme.shape.extra_large.to_bits(),
+    )
+        .hash(h);
+    for sh in theme.elevation.levels {
+        (sh.spread.to_bits(), sh.strength.to_bits()).hash(h);
+    }
+    (
+        theme.states.hovered.to_bits(),
+        theme.states.focused.to_bits(),
+        theme.states.pressed.to_bits(),
+        theme.states.disabled.to_bits(),
+    )
+        .hash(h);
+    (
         theme.density.kind as u8,
+        theme.density.margin.to_bits(),
+        theme.density.gap.to_bits(),
+        theme.density.padding.to_bits(),
         theme.density.row_height.to_bits(),
         theme.density.control_height.to_bits(),
-        theme.density.padding.to_bits(),
-        theme.density.gap.to_bits(),
+        theme.density.min_target.to_bits(),
+        theme.density.top_bar.to_bits(),
+        theme.density.bottom_bar.to_bits(),
     )
         .hash(h);
 }
@@ -2657,5 +2714,60 @@ mod tests {
         assert!(!rt.text_mode(&l));
         let typed = Input { text: vec![crate::platform::input::TextInput::Char('a')], ..Input::default() };
         assert!(rt.process(&l, &typed, &theme, 0.0).is_empty());
+    }
+
+    #[test]
+    fn theme_hash_tracks_typography_elevation_and_state_tokens() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+        let digest = |t: &Theme| {
+            let mut h = DefaultHasher::new();
+            hash_theme(t, &mut h);
+            h.finish()
+        };
+        let base = Theme::default();
+        let base_h = digest(&base);
+
+        let mut typo = base;
+        typo.typography.body_strong.weight = crate::platform::fonts::Weight::Regular;
+        assert_ne!(digest(&typo), base_h, "typography weight changes hash");
+
+        let mut elev = base;
+        elev.elevation.levels[1].strength += 0.1;
+        assert_ne!(digest(&elev), base_h, "elevation strength changes hash");
+
+        let mut states = base;
+        states.states.disabled = 0.5;
+        assert_ne!(digest(&states), base_h, "disabled state opacity changes hash");
+    }
+
+    #[test]
+    fn stacked_modal_scrim_only_cuts_out_surfaces_painted_after_it() {
+        let theme = Theme::default();
+        let dlg: Element<Msg> = crate::shell::dialog("Tall", "Body").action("OK", Msg::Press(0)).into();
+        let kb: Element<Msg> = crate::keyboard::Keyboard::new("Name", "").view(|_| Msg::Back);
+        let page: Element<Msg> = shelled(
+            crate::shell::page("p")
+                .body(button("Open").on_press(Msg::Press(0)))
+                .overlay(Some(dlg))
+                .overlay(Some(kb))
+                .into(),
+        );
+        let l = lay(&page, 960.0, 720.0);
+        let screen = l.nodes[0].rect;
+        let mut rt = Runtime::new();
+        // Settle both modals' entrance animations.
+        rt.step(&l, &theme, 0.0, 0.016);
+        let occluders = rt.modal_occluders(&l, screen, &theme, 5.0);
+        assert_eq!(occluders.len(), 2, "both settled modals report opaque surfaces");
+        let scrims: Vec<usize> =
+            l.nodes.iter().enumerate().filter_map(|(i, n)| matches!(n.el.widget, Widget::Scrim).then_some(i)).collect();
+        assert_eq!(scrims.len(), 2);
+        let (dlg_surface_idx, dlg_rect) = (occluders[0].1, occluders[0].2);
+        let (kb_surface_idx, kb_rect) = (occluders[1].1, occluders[1].2);
+        assert!(scrims[0] < dlg_surface_idx && dlg_surface_idx < scrims[1] && scrims[1] < kb_surface_idx);
+        // The upper keyboard scrim must not cut out the earlier dialog surface.
+        assert_eq!(scrim_cutout(&occluders, scrims[1], l.nodes[scrims[1]].rect), Some(kb_rect));
+        assert_ne!(scrim_cutout(&occluders, scrims[1], l.nodes[scrims[1]].rect), Some(dlg_rect));
     }
 }
