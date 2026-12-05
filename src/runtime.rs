@@ -1331,7 +1331,7 @@ impl Runtime {
             let mut s_idx = modal_idx;
             while s_idx < modal.end {
                 let n = &layout.nodes[s_idx];
-                if s_idx > modal_idx && n.el.layer == Layer::Modal {
+                if (s_idx > modal_idx && n.el.layer == Layer::Modal) || matches!(n.el.widget, Widget::Carousel { .. }) {
                     s_idx = n.end;
                     continue;
                 }
@@ -1350,15 +1350,10 @@ impl Runtime {
                             });
                         if settled {
                             let r = n.rect;
-                            let top_inset = radius.max(1.0);
-                            let bot_inset = if r.bottom() >= screen.bottom() - 0.5 { 0.0 } else { radius.max(1.0) };
-                            let inner = Rect::new(
-                                r.x + 1.0,
-                                r.y + top_inset,
-                                (r.w - 2.0).max(0.0),
-                                (r.h - top_inset - bot_inset).max(0.0),
-                            )
-                            .intersect(&screen);
+                            let inset = radius.min(r.w * 0.5).min(r.h * 0.5).max(1.0);
+                            let inner =
+                                Rect::new(r.x + 1.0, r.y + inset, (r.w - 2.0).max(0.0), (r.h - 2.0 * inset).max(0.0))
+                                    .intersect(&screen);
                             if inner.w > 16.0 && inner.h > 16.0 {
                                 let area = inner.w * inner.h;
                                 if best.is_none_or(|(_, b)| area > b.w * b.h) {
@@ -2766,8 +2761,19 @@ mod tests {
         let (dlg_surface_idx, dlg_rect) = (occluders[0].1, occluders[0].2);
         let (kb_surface_idx, kb_rect) = (occluders[1].1, occluders[1].2);
         assert!(scrims[0] < dlg_surface_idx && dlg_surface_idx < scrims[1] && scrims[1] < kb_surface_idx);
-        // The upper keyboard scrim must not cut out the earlier dialog surface.
+        // The upper keyboard scrim must not cut out the earlier dialog surface,
+        // and the keyboard's rounded bottom corners must stay outside its cutout.
         assert_eq!(scrim_cutout(&occluders, scrims[1], l.nodes[scrims[1]].rect), Some(kb_rect));
         assert_ne!(scrim_cutout(&occluders, scrims[1], l.nodes[scrims[1]].rect), Some(dlg_rect));
+        assert!(kb_rect.bottom() < screen.bottom() - 10.0, "rounded bottom corners stay outside cutout");
+
+        // Carousel cards inside a modal are drawn transformed and must not act as screen-space occluders.
+        let cards = (0..3u8).map(|i| crate::widgets::card(text(format!("{i}"))).on_press(Msg::Press(i))).collect();
+        let modal_carousel: Element<Msg> = stack([carousel(0, cards, Msg::Tab)]).fill().modal();
+        let page2: Element<Msg> =
+            shelled(crate::shell::page("p").body(button("Open")).overlay(Some(modal_carousel)).into());
+        let l2 = lay(&page2, 960.0, 720.0);
+        rt.step(&l2, &theme, 0.0, 0.016);
+        assert!(rt.modal_occluders(&l2, l2.nodes[0].rect, &theme, 5.0).is_empty());
     }
 }
