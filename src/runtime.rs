@@ -1050,6 +1050,328 @@ impl Runtime {
         Some((t, (1.0 - t) * 18.0))
     }
 
+    /// Prepares off-screen carousel card textures before `BeginDrawing()`.
+    ///
+    /// On tile-based mobile GPUs (Mali / Panfrost), switching into an off-screen
+    /// render target inside `BeginDrawing()` splits the main framebuffer render
+    /// pass into multiple tile store/reload passes. Calling this before
+    /// `BeginDrawing()` keeps every off-screen render cleanly ahead of the main
+    /// pass, and skips repainting cards whose content signature has not changed.
+    pub fn prepare_targets<M>(
+        &self,
+        p: &mut Painter,
+        layout: &Layout<M>,
+        status: &Status,
+        hints: &[Hint],
+        swap_ab: bool,
+        now: f64,
+    ) {
+        let mut disabled_until: Option<usize> = None;
+        let mut i = 0;
+        while i < layout.nodes.len() {
+            if disabled_until.is_some_and(|end| end <= i) {
+                disabled_until = None;
+            }
+            let n = &layout.nodes[i];
+            if n.clip.is_empty() {
+                i = n.end;
+                continue;
+            }
+            if n.el.disabled && disabled_until.is_none() {
+                disabled_until = Some(n.end);
+            }
+            if matches!(n.el.widget, Widget::Carousel { .. }) {
+                let disabled = disabled_until.is_some();
+                self.prepare_carousel_targets(p, layout, i, disabled, now, status, hints, swap_ab);
+                i = n.end;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_carousel_targets<M>(
+        &self,
+        p: &mut Painter,
+        layout: &Layout<M>,
+        i: usize,
+        carousel_disabled: bool,
+        now: f64,
+        status: &Status,
+        hints: &[Hint],
+        swap_ab: bool,
+    ) {
+        let Some(sh) = shelf(layout, i) else { return };
+        let node = &layout.nodes[i];
+        p.keep_target_owner(node.id);
+        let cards = children(layout, i);
+        let st = self.carousels.get(&node.id).copied().unwrap_or_else(|| Turning::new(&sh, now));
+        let (cw, ch) = sh.card;
+        let px = p.scale * p.dpi * sh.s;
+        let (tw, th) = (((cw + 2.0 * CARD_PAD) * px).round() as u32, ((ch + 2.0 * CARD_PAD) * px).round() as u32);
+        let shown = visible_cards(st.pos.value, sh.n, sh.wraps);
+        for &(k, _) in &shown {
+            let Some(&root) = cards.get(k) else { continue };
+            self.paint_carousel_card(p, layout, node.id, root, tw, th, px, carousel_disabled, status, hints, swap_ab);
+            p.mark_target_prepared((node.id, layout.nodes[root].id));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_carousel_card<M>(
+        &self,
+        p: &mut Painter,
+        layout: &Layout<M>,
+        carousel_id: Id,
+        root: usize,
+        tw: u32,
+        th: u32,
+        px: f32,
+        carousel_disabled: bool,
+        status: &Status,
+        hints: &[Hint],
+        swap_ab: bool,
+    ) -> raylib_sys::Texture2D {
+        let r = layout.nodes[root].rect;
+        let origin = (CARD_PAD - r.x, CARD_PAD - r.y);
+        let card_id = layout.nodes[root].id;
+        let sig = self.card_signature(p, layout, root, tw, th, px, carousel_disabled);
+        p.paint_target_cached((carousel_id, card_id), tw, th, sig, origin, px, |p| {
+            let mut active_clip: Option<Rect> = None;
+            for c in root..layout.nodes[root].end {
+                let n = &layout.nodes[c];
+                let clip = card_clip(layout, root, c);
+                if clip.is_some_and(|cl| cl.intersect(&n.rect).is_empty()) {
+                    continue;
+                }
+                if matches!(n.el.widget, Widget::None) {
+                    continue;
+                }
+                let want = clip.map(|cl| cl.offset(origin.0, origin.1));
+                if active_clip != want {
+                    if active_clip.is_some() {
+                        p.pop_clip();
+                    }
+                    if let Some(cl) = want {
+                        p.push_clip(cl);
+                    }
+                    active_clip = want;
+                }
+                // Disabled cards and their parts are drawn disabled.
+                let disabled = carousel_disabled
+                    || layout.ancestry(c).take_while(|&k| k >= root).any(|k| layout.nodes[k].el.disabled);
+                let card_states = States { disabled, ..States::default() };
+                let anim = self.anim.get(&n.id).copied().unwrap_or(0.0);
+                let cx = DrawCx { states: card_states, anim, status, hints, swap_ab };
+                draw(p, &n.el.widget, n.rect, &cx);
+            }
+            if active_clip.is_some() {
+                p.pop_clip();
+            }
+        })
+    }
+
+    /// Computes a content signature for a static carousel card so unchanged
+    /// cards reuse their cached off-screen texture during turning animations.
+    /// Returns `None` if the card contains live/dynamic widgets.
+    #[allow(clippy::too_many_arguments)]
+    fn card_signature<M>(
+        &self,
+        p: &mut Painter,
+        layout: &Layout<M>,
+        root: usize,
+        tw: u32,
+        th: u32,
+        px: f32,
+        carousel_disabled: bool,
+    ) -> Option<u64> {
+        use crate::images::{Fit, Key, ALL_CORNERS, TOP_CORNERS};
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        (tw, th, px.to_bits(), p.fonts.generation(), carousel_disabled).hash(&mut h);
+        hash_theme(&p.theme, &mut h);
+        let root_r = layout.nodes[root].rect;
+        for c in root..layout.nodes[root].end {
+            let n = &layout.nodes[c];
+            if live(&n.el.widget) {
+                return None;
+            }
+            let clip = card_clip(layout, root, c);
+            if clip.is_some_and(|cl| cl.intersect(&n.rect).is_empty()) {
+                continue;
+            }
+            let disabled =
+                carousel_disabled || layout.ancestry(c).take_while(|&k| k >= root).any(|k| layout.nodes[k].el.disabled);
+            (
+                n.id,
+                disabled,
+                (n.rect.x - root_r.x).to_bits(),
+                (n.rect.y - root_r.y).to_bits(),
+                n.rect.w.to_bits(),
+                n.rect.h.to_bits(),
+                self.anim.get(&n.id).copied().unwrap_or(0.0).to_bits(),
+            )
+                .hash(&mut h);
+            if let Some(cl) = clip {
+                (1u8, (cl.x - root_r.x).to_bits(), (cl.y - root_r.y).to_bits(), cl.w.to_bits(), cl.h.to_bits())
+                    .hash(&mut h);
+            } else {
+                0u8.hash(&mut h);
+            }
+            match &n.el.widget {
+                Widget::None => 0u8.hash(&mut h),
+                Widget::Background => 1u8.hash(&mut h),
+                Widget::Surface { color, role, radius, elevation, border } => {
+                    (2u8, color.map(color_bits), *role as u8, radius.to_bits(), *elevation, *border).hash(&mut h);
+                }
+                Widget::Scrim => 3u8.hash(&mut h),
+                Widget::Text { text, style, size, role, color, wrap, align } => {
+                    (
+                        4u8,
+                        text,
+                        *style as u8,
+                        size.map(|s| (s.size.to_bits(), s.line.to_bits(), s.weight)),
+                        *role as u8,
+                        color.map(color_bits),
+                        *wrap,
+                        *align as u8,
+                    )
+                        .hash(&mut h);
+                }
+                Widget::Icon { icon, size, role, color, badge } => {
+                    (5u8, icon, size.to_bits(), *role as u8, color.map(color_bits)).hash(&mut h);
+                    hash_badge(badge.as_ref(), &mut h);
+                }
+                Widget::Button { label, icon, style, badge } => {
+                    (6u8, label, icon, *style as u8).hash(&mut h);
+                    hash_badge(badge.as_ref(), &mut h);
+                }
+                Widget::ListRow { label, detail, icon, trailing, accent, badge } => {
+                    (7u8, label, detail, icon, accent.map(|r| r as u8)).hash(&mut h);
+                    hash_trailing(trailing, &mut h);
+                    hash_badge(badge.as_ref(), &mut h);
+                }
+                Widget::Chip { label, selected, icon } => (8u8, label, selected, icon).hash(&mut h),
+                Widget::SegmentBar => 9u8.hash(&mut h),
+                Widget::Segment { labels, index, selected } => {
+                    (10u8, labels.as_slice(), index, selected).hash(&mut h);
+                }
+                Widget::Section(s) => (11u8, s).hash(&mut h),
+                Widget::Switch(on) => (12u8, on).hash(&mut h),
+                Widget::Slider { value } => (13u8, value.to_bits()).hash(&mut h),
+                Widget::Progress { value, role } => (14u8, value.to_bits(), *role as u8).hash(&mut h),
+                Widget::Tile { title, subtitle, color, icon, badge, image } => {
+                    (15u8, title, subtitle, color_bits(*color), icon).hash(&mut h);
+                    hash_badge(badge.as_ref(), &mut h);
+                    let tex_id = image.as_ref().and_then(|src| {
+                        let text_h = crate::widgets::tile_text_height(&p.theme, subtitle.is_some());
+                        let key = Key::new(
+                            src,
+                            n.rect.w,
+                            (n.rect.h - text_h).max(1.0),
+                            px,
+                            p.theme.shape.large,
+                            TOP_CORNERS,
+                            Fit::Cover,
+                        );
+                        p.images.get(&key).map(|t| t.id)
+                    });
+                    (image.as_ref(), tex_id).hash(&mut h);
+                }
+                Widget::Image { src, fit, aspect, radius } => {
+                    let rad = radius.unwrap_or(p.theme.shape.medium);
+                    let key = Key::new(src, n.rect.w, n.rect.h, px, rad, ALL_CORNERS, *fit);
+                    let tex_id = p.images.get(&key).map(|t| t.id);
+                    (16u8, src, fit, aspect.to_bits(), radius.map(f32::to_bits), tex_id).hash(&mut h);
+                }
+                Widget::TabBar => 17u8.hash(&mut h),
+                Widget::Tab { label, index, selected } => (18u8, label, index, selected).hash(&mut h),
+                Widget::Swatch { color, label, detail } => (19u8, color_bits(*color), label, detail).hash(&mut h),
+                Widget::Divider => 20u8.hash(&mut h),
+                Widget::Key { face, accent, active } => {
+                    21u8.hash(&mut h);
+                    match face {
+                        crate::element::KeyFace::Text(t) => (0u8, t).hash(&mut h),
+                        crate::element::KeyFace::Icon(ic) => (1u8, ic).hash(&mut h),
+                    }
+                    (accent, active).hash(&mut h);
+                }
+                Widget::Field { text, placeholder, masked, cursor } => {
+                    (22u8, text, placeholder, masked, cursor).hash(&mut h);
+                }
+                Widget::Toast(t) => (23u8, t).hash(&mut h),
+                Widget::Spinner | Widget::Carousel { .. } | Widget::StatusBar | Widget::HintBar | Widget::Custom(_) => {
+                    return None;
+                }
+            }
+        }
+        Some(h.finish())
+    }
+
+    /// Finds the strictly opaque inner rectangle of each settled `Layer::Modal`
+    /// surface as `(modal_idx, surface_idx, rect)`, so hidden `Layer::Normal`
+    /// widgets and the covered part of any earlier `Widget::Scrim` can be skipped
+    /// with zero visual difference.
+    fn modal_occluders<M>(
+        &self,
+        layout: &Layout<M>,
+        screen: Rect,
+        theme: &Theme,
+        now: f64,
+    ) -> Vec<(usize, usize, Rect)> {
+        let mut out = Vec::new();
+        for (modal_idx, modal) in layout.nodes.iter().enumerate() {
+            if modal.el.layer != Layer::Modal {
+                continue;
+            }
+            let mut best: Option<(usize, Rect)> = None;
+            let mut s_idx = modal_idx;
+            while s_idx < modal.end {
+                let n = &layout.nodes[s_idx];
+                if (s_idx > modal_idx && n.el.layer == Layer::Modal) || matches!(n.el.widget, Widget::Carousel { .. }) {
+                    s_idx = n.end;
+                    continue;
+                }
+                if n.clip == screen {
+                    if let Widget::Surface { color, role, radius, .. } = &n.el.widget {
+                        let col = color.unwrap_or(theme.colors.role(*role));
+                        let settled = col.a == 255
+                            && layout.ancestry(s_idx).all(|a| {
+                                let anc = &layout.nodes[a];
+                                if anc.el.appear || anc.el.layer == Layer::Toast {
+                                    self.appearance(layout, a, theme, now)
+                                        .is_some_and(|(fade, slide)| fade >= 0.999 && slide.abs() <= 0.01)
+                                } else {
+                                    true
+                                }
+                            });
+                        if settled {
+                            let r = n.rect;
+                            let inset = radius.min(r.w * 0.5).min(r.h * 0.5).max(1.0);
+                            let inner =
+                                Rect::new(r.x + 1.0, r.y + inset, (r.w - 2.0).max(0.0), (r.h - 2.0 * inset).max(0.0))
+                                    .intersect(&screen);
+                            if inner.w > 16.0 && inner.h > 16.0 {
+                                let area = inner.w * inner.h;
+                                if best.is_none_or(|(_, b)| area > b.w * b.h) {
+                                    best = Some((s_idx, inner));
+                                }
+                            }
+                        }
+                    }
+                }
+                s_idx += 1;
+            }
+            if let Some((surface_idx, r)) = best {
+                out.push((modal_idx, surface_idx, r));
+            }
+        }
+        out
+    }
+
     /// Draws the tree: each node over its parent, the focused node over its
     /// siblings, every layer over the ones before it.
     pub fn draw<M>(
@@ -1063,35 +1385,108 @@ impl Runtime {
     ) {
         let screen = layout.nodes.first().map_or(Rect::ZERO, |n| n.rect);
         let theme = p.theme;
-        // (subtree end, opacity and origin to restore, whether a clip was pushed)
+        let occluders = self.modal_occluders(layout, screen, &theme, now);
+        // (subtree end, opacity and origin to restore)
         let mut restore: Vec<(usize, f32, (f32, f32))> = Vec::new();
         let mut disabled_until: Option<usize> = None;
         let mut deferred: Option<(usize, States)> = None;
+        // Deferred keyboard key faces so all key backgrounds batch in ShapeAtlas
+        // before drawing icon faces and grouped text faces (90 draws -> 3).
+        let mut key_faces: Vec<(usize, States, f32, (f32, f32))> = Vec::new();
         let focus = self.focus.and_then(|id| layout.index_of(id));
         let mut i = 0;
+        // Keep the active scissor across consecutive siblings with the same
+        // clip rect so scrolling containers do not flush the render batch on
+        // every child.
+        let mut active_clip: Option<Rect> = None;
+        let set_clip = |p: &mut Painter, active: &mut Option<Rect>, want: Option<Rect>| {
+            if *active == want {
+                return;
+            }
+            if active.is_some() {
+                p.pop_clip();
+            }
+            if let Some(r) = want {
+                p.push_clip(r);
+            }
+            *active = want;
+        };
+        let flush_key_faces =
+            |p: &mut Painter, active: &mut Option<Rect>, faces: &mut Vec<(usize, States, f32, (f32, f32))>| {
+                if faces.is_empty() {
+                    return;
+                }
+                let (saved_o, saved_org) = (p.opacity, p.origin);
+                // Pass 1: icon keys (keeps ShapeAtlas bound right after key backgrounds).
+                // Pass 2: single-char keys (Font 28 Regular).
+                // Pass 3: word keys (Font 22 Bold).
+                for pass in 0..3u8 {
+                    for &(k, states, opacity, origin) in faces.iter() {
+                        let n = &layout.nodes[k];
+                        let Widget::Key { face, accent, active: key_active } = &n.el.widget else { continue };
+                        let bucket = match face {
+                            crate::element::KeyFace::Icon(_) => 0,
+                            crate::element::KeyFace::Text(t) if t.chars().count() == 1 => 1,
+                            crate::element::KeyFace::Text(_) => 2,
+                        };
+                        if bucket != pass {
+                            continue;
+                        }
+                        let want_clip = (n.clip != screen).then_some(n.clip);
+                        set_clip(p, active, want_clip);
+                        p.opacity = opacity;
+                        p.origin = origin;
+                        crate::widgets::key_face(p, n.rect, face, *accent, *key_active, &states);
+                    }
+                }
+                p.opacity = saved_o;
+                p.origin = saved_org;
+                faces.clear();
+            };
         // A focused leaf is drawn after its siblings so its ring is on top; a
         // focused container is drawn in place, under its children, and only
         // its ring waits (`ring_only`).
-        let draw_node = |p: &mut Painter, k: usize, states: States, ring_only: bool| {
+        let draw_node = |p: &mut Painter,
+                         active: &mut Option<Rect>,
+                         faces: &mut Vec<(usize, States, f32, (f32, f32))>,
+                         k: usize,
+                         states: States,
+                         ring_only: bool| {
             let n = &layout.nodes[k];
-            let clipped = n.clip != screen;
-            if clipped {
-                p.push_clip(n.clip);
-            }
             let container = n.end > k + 1;
-            if !ring_only {
+            let plain =
+                container || matches!(n.el.widget, Widget::None | Widget::Surface { .. } | Widget::Swatch { .. });
+            let draws_ring = states.focused && plain && (ring_only || !container);
+            let draws_widget = !ring_only && !matches!(n.el.widget, Widget::None);
+            if !draws_widget && !draws_ring {
+                return;
+            }
+            let want_clip = (n.clip != screen).then_some(n.clip);
+            set_clip(p, active, want_clip);
+            if draws_widget {
+                if let Widget::Key { face, accent, active: key_active } = &n.el.widget {
+                    crate::widgets::key_bg(p, n.rect, face, *accent, *key_active, &states);
+                    faces.push((k, states, p.opacity, p.origin));
+                    return;
+                }
+                if matches!(n.el.widget, Widget::Scrim) {
+                    if let Some(oq) = scrim_cutout(&occluders, k, n.rect) {
+                        let c = p.colors().scrim;
+                        let r = n.rect;
+                        // Four strips around an opaque modal surface painted after this scrim.
+                        p.rect(r.x, r.y, r.w, (oq.y - r.y).max(0.0), 0.0, c);
+                        p.rect(r.x, oq.bottom(), r.w, (r.bottom() - oq.bottom()).max(0.0), 0.0, c);
+                        p.rect(r.x, oq.y, (oq.x - r.x).max(0.0), oq.h, 0.0, c);
+                        p.rect(oq.right(), oq.y, (r.right() - oq.right()).max(0.0), oq.h, 0.0, c);
+                        return;
+                    }
+                }
                 let states = if container { States { focused: false, ..states } } else { states };
                 let cx = DrawCx { states, anim: self.anim.get(&n.id).copied().unwrap_or(0.0), status, hints, swap_ab };
                 draw(p, &n.el.widget, n.rect, &cx);
             }
-            // Containers made focusable get the plain focus ring.
-            let plain =
-                container || matches!(n.el.widget, Widget::None | Widget::Surface { .. } | Widget::Swatch { .. });
-            if states.focused && plain && (ring_only || !container) {
+            if draws_ring {
                 p.focus_ring(n.rect.x, n.rect.y, n.rect.w, n.rect.h, p.theme.shape.medium, states.pop);
-            }
-            if clipped {
-                p.pop_clip();
             }
         };
         while i < layout.nodes.len() {
@@ -1106,12 +1501,32 @@ impl Runtime {
             let n = &layout.nodes[i];
             if n.el.layer != Layer::Normal {
                 if let Some((k, s)) = deferred.take() {
-                    draw_node(p, k, s, layout.nodes[k].end > k + 1);
+                    draw_node(p, &mut active_clip, &mut key_faces, k, s, layout.nodes[k].end > k + 1);
                 }
+                flush_key_faces(p, &mut active_clip, &mut key_faces);
             }
             if n.clip.is_empty() || n.rect.intersect(&n.clip.grow(24.0)).is_empty() && n.end == i + 1 {
                 i = if n.clip.is_empty() { n.end } else { i + 1 };
                 continue;
+            }
+            // Skip Normal-layer elements completely hidden behind a settled opaque modal sheet.
+            if !occluders.is_empty() && n.el.layer == Layer::Normal {
+                if n.end == i + 1 {
+                    if let Some(pad) = widget_paint_margin(&n.el.widget, &theme) {
+                        let bounds = n.rect.grow(pad).intersect(&n.clip);
+                        if !bounds.is_empty()
+                            && occluders.iter().any(|&(modal_idx, _, oq)| i < modal_idx && rect_contains(&oq, &bounds))
+                        {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                } else if n.clip != screen
+                    && occluders.iter().any(|&(modal_idx, _, oq)| n.end <= modal_idx && rect_contains(&oq, &n.clip))
+                {
+                    i = n.end;
+                    continue;
+                }
             }
             if n.el.appear || n.el.layer == Layer::Toast {
                 match self.appearance(layout, i, &theme, now) {
@@ -1131,37 +1546,35 @@ impl Runtime {
             }
             let states = self.states(layout, i, disabled_until.is_some(), now);
             if matches!(n.el.widget, Widget::Carousel { .. }) {
-                let clipped = n.clip != screen;
-                if clipped {
-                    p.push_clip(n.clip);
-                }
+                let want_clip = (n.clip != screen).then_some(n.clip);
+                set_clip(p, &mut active_clip, want_clip);
                 self.draw_carousel(p, layout, i, states, now, status, hints, swap_ab);
-                if clipped {
-                    p.pop_clip();
-                }
                 i = n.end;
                 continue;
             }
             if Some(i) == focus && states.focused {
                 if n.end > i + 1 {
-                    draw_node(p, i, states, false);
+                    draw_node(p, &mut active_clip, &mut key_faces, i, states, false);
                 }
                 deferred = Some((i, states));
             } else {
-                draw_node(p, i, states, false);
+                draw_node(p, &mut active_clip, &mut key_faces, i, states, false);
             }
             i += 1;
         }
         if let Some((k, s)) = deferred.take() {
-            draw_node(p, k, s, layout.nodes[k].end > k + 1);
+            draw_node(p, &mut active_clip, &mut key_faces, k, s, layout.nodes[k].end > k + 1);
         }
+        flush_key_faces(p, &mut active_clip, &mut key_faces);
+        set_clip(p, &mut active_clip, None);
         p.opacity = 1.0;
         p.origin = (0.0, 0.0);
     }
 
-    /// Draws carousel `i`: each visible card painted into its own picture,
-    /// then the front card's shadow, the pictures turned in 3D from far to
-    /// near, and the focus ring around the front card.
+    /// Draws carousel `i`: uses the off-screen card pictures prepared before
+    /// `BeginDrawing()` (lazily painting any missing card if `prepare_targets`
+    /// was not called), then draws the front card's shadow, the turned pictures
+    /// in a single premultiplied-alpha batch, and the focus ring.
     #[allow(clippy::too_many_arguments)]
     fn draw_carousel<M>(
         &self,
@@ -1176,6 +1589,7 @@ impl Runtime {
     ) {
         let Some(sh) = shelf(layout, i) else { return };
         let node = &layout.nodes[i];
+        p.keep_target_owner(node.id);
         let cards = children(layout, i);
         let st = self.carousels.get(&node.id).copied().unwrap_or_else(|| Turning::new(&sh, now));
         let age = (now - st.born) as f32;
@@ -1187,32 +1601,11 @@ impl Runtime {
         let (tw, th) = (((cw + 2.0 * CARD_PAD) * px).round() as u32, ((ch + 2.0 * CARD_PAD) * px).round() as u32);
         let shown = visible_cards(st.pos.value, sh.n, sh.wraps);
         let mut faces = Vec::with_capacity(shown.len());
-        for (slot, &(k, d)) in shown.iter().enumerate() {
+        for &(k, d) in &shown {
             let Some(&root) = cards.get(k) else { continue };
-            let r = layout.nodes[root].rect;
-            let origin = (CARD_PAD - r.x, CARD_PAD - r.y);
-            let tex = p.paint_target((node.id, slot), tw, th, origin, px, |p| {
-                for c in root..layout.nodes[root].end {
-                    let n = &layout.nodes[c];
-                    // Scrollers inside the card clip their content, in the picture's coordinates.
-                    let clip = card_clip(layout, root, c);
-                    if clip.is_some_and(|cl| cl.intersect(&n.rect).is_empty()) {
-                        continue;
-                    }
-                    if let Some(cl) = clip {
-                        p.push_clip(cl.offset(origin.0, origin.1));
-                    }
-                    // Disabled cards and their parts are drawn disabled.
-                    let disabled = states.disabled
-                        || layout.ancestry(c).take_while(|&k| k >= root).any(|k| layout.nodes[k].el.disabled);
-                    let card_states = States { disabled, ..States::default() };
-                    let anim = self.anim.get(&n.id).copied().unwrap_or(0.0);
-                    let cx = DrawCx { states: card_states, anim, status, hints, swap_ab };
-                    draw(p, &n.el.widget, n.rect, &cx);
-                    if clip.is_some() {
-                        p.pop_clip();
-                    }
-                }
+            let card_id = layout.nodes[root].id;
+            let tex = p.take_prepared_target((node.id, card_id)).unwrap_or_else(|| {
+                self.paint_carousel_card(p, layout, node.id, root, tw, th, px, states.disabled, status, hints, swap_ab)
             });
             faces.push((tex, d));
         }
@@ -1232,13 +1625,15 @@ impl Runtime {
                 p.shadow(cx - w / 2.0, mid_y - h / 2.0, w, h, radius, shadow.spread, shadow.strength * near * fade);
             }
         }
-        for &(tex, d) in &faces {
-            let pl = sh.places.place(d);
-            let near = (1.0 - d.abs()).max(0.0);
-            let k = pl[1] * grow * s;
-            let (cx, w, h) = (mid_x + pl[0] * cw * s, (cw + 2.0 * CARD_PAD) * k, (ch + 2.0 * CARD_PAD) * k);
-            p.turned(tex, cx, mid_y, w, h, pl[2] + st.swing.value * near, pl[3] * fade, 3.8 * cw * s);
-        }
+        p.turned_batch(|p| {
+            for &(tex, d) in &faces {
+                let pl = sh.places.place(d);
+                let near = (1.0 - d.abs()).max(0.0);
+                let k = pl[1] * grow * s;
+                let (cx, w, h) = (mid_x + pl[0] * cw * s, (cw + 2.0 * CARD_PAD) * k, (ch + 2.0 * CARD_PAD) * k);
+                p.turned_quads(tex, cx, mid_y, w, h, pl[2] + st.swing.value * near, pl[3] * fade, 3.8 * cw * s);
+            }
+        });
         if states.focused {
             if let Some(&(_, d)) = shown.iter().min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
                 let ring = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0);
@@ -1271,8 +1666,119 @@ fn same_geometry(a: &(Rect, Vec<(f32, f32)>), b: &(Rect, Vec<(f32, f32)>)) -> bo
         && a.1.iter().zip(&b.1).all(|(p, q)| near(p.0, q.0) && near(p.1, q.1))
 }
 
+fn rect_contains(outer: &Rect, inner: &Rect) -> bool {
+    inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+}
+
+fn scrim_cutout(occluders: &[(usize, usize, Rect)], scrim_idx: usize, scrim_rect: Rect) -> Option<Rect> {
+    occluders
+        .iter()
+        .filter(|&&(_, surface_idx, oq)| surface_idx > scrim_idx && rect_contains(&scrim_rect, &oq))
+        .map(|&(_, _, oq)| oq)
+        .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
+/// Conservative logical margin that a leaf widget's painted output (shadows,
+/// focus ring, badges) may extend past its layout rect, or `None` when the
+/// widget must never be occlusion-culled.
+fn widget_paint_margin(w: &Widget, theme: &Theme) -> Option<f32> {
+    match w {
+        Widget::Background | Widget::Custom(_) => None,
+        Widget::Surface { elevation, .. } => Some((theme.elevation.level(*elevation).spread * 1.35 + 2.0).max(16.0)),
+        Widget::Tile { .. } => Some(24.0),
+        Widget::Toast(_) => Some(22.0),
+        _ => Some(16.0),
+    }
+}
+
 fn theme_ease(t: f32) -> f32 {
     crate::theme::Easing::Out.apply(t)
+}
+
+fn color_bits(c: raylib_sys::Color) -> [u8; 4] {
+    [c.r, c.g, c.b, c.a]
+}
+
+fn hash_badge<H: std::hash::Hasher>(badge: Option<&crate::element::Badge>, h: &mut H) {
+    use std::hash::Hash;
+    match badge {
+        None => 0u8.hash(h),
+        Some(crate::element::Badge::Dot) => 1u8.hash(h),
+        Some(crate::element::Badge::Text(t)) => (2u8, t).hash(h),
+    }
+}
+
+fn hash_trailing<H: std::hash::Hasher>(trailing: &Trailing, h: &mut H) {
+    use std::hash::Hash;
+    match trailing {
+        Trailing::None => 0u8.hash(h),
+        Trailing::Chevron => 1u8.hash(h),
+        Trailing::Value(v) => (2u8, v).hash(h),
+        Trailing::Switch(on) => (3u8, on).hash(h),
+        Trailing::Slider(v, t) => (4u8, v.to_bits(), t).hash(h),
+        Trailing::Choice(v) => (5u8, v).hash(h),
+        Trailing::Check(on) => (6u8, on).hash(h),
+        Trailing::Radio(on) => (7u8, on).hash(h),
+        Trailing::Spinner => 8u8.hash(h),
+    }
+}
+
+fn hash_theme<H: std::hash::Hasher>(theme: &Theme, h: &mut H) {
+    use std::hash::Hash;
+    let c = theme.colors;
+    c.dark.hash(h);
+    [
+        color_bits(c.background_top),
+        color_bits(c.background_bottom),
+        color_bits(c.surface),
+        color_bits(c.surface_variant),
+        color_bits(c.outline),
+        color_bits(c.on_surface),
+        color_bits(c.on_surface_variant),
+        color_bits(c.faint),
+        color_bits(c.primary),
+        color_bits(c.primary_bright),
+        color_bits(c.on_primary),
+        color_bits(c.error),
+        color_bits(c.success),
+        color_bits(c.warning),
+        color_bits(c.shadow),
+        color_bits(c.scrim),
+    ]
+    .hash(h);
+    let t = theme.typography;
+    for style in [t.display, t.headline, t.title, t.body, t.body_strong, t.label, t.caption] {
+        (style.size.to_bits(), style.weight, style.line.to_bits()).hash(h);
+    }
+    (
+        theme.shape.small.to_bits(),
+        theme.shape.medium.to_bits(),
+        theme.shape.large.to_bits(),
+        theme.shape.extra_large.to_bits(),
+    )
+        .hash(h);
+    for sh in theme.elevation.levels {
+        (sh.spread.to_bits(), sh.strength.to_bits()).hash(h);
+    }
+    (
+        theme.states.hovered.to_bits(),
+        theme.states.focused.to_bits(),
+        theme.states.pressed.to_bits(),
+        theme.states.disabled.to_bits(),
+    )
+        .hash(h);
+    (
+        theme.density.kind as u8,
+        theme.density.margin.to_bits(),
+        theme.density.gap.to_bits(),
+        theme.density.padding.to_bits(),
+        theme.density.row_height.to_bits(),
+        theme.density.control_height.to_bits(),
+        theme.density.min_target.to_bits(),
+        theme.density.top_bar.to_bits(),
+        theme.density.bottom_bar.to_bits(),
+    )
+        .hash(h);
 }
 
 #[cfg(test)]
@@ -2218,5 +2724,82 @@ mod tests {
         assert!(!rt.text_mode(&l));
         let typed = Input { text: vec![crate::platform::input::TextInput::Char('a')], ..Input::default() };
         assert!(rt.process(&l, &typed, &theme, 0.0).is_empty());
+    }
+
+    #[test]
+    fn theme_hash_tracks_typography_elevation_and_state_tokens() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+        let digest = |t: &Theme| {
+            let mut h = DefaultHasher::new();
+            hash_theme(t, &mut h);
+            h.finish()
+        };
+        let base = Theme::default();
+        let base_h = digest(&base);
+
+        let mut typo = base;
+        typo.typography.body_strong.weight = crate::platform::fonts::Weight::Regular;
+        assert_ne!(digest(&typo), base_h, "typography weight changes hash");
+
+        let mut elev = base;
+        elev.elevation.levels[1].strength += 0.1;
+        assert_ne!(digest(&elev), base_h, "elevation strength changes hash");
+
+        let mut states = base;
+        states.states.disabled = 0.5;
+        assert_ne!(digest(&states), base_h, "disabled state opacity changes hash");
+    }
+
+    #[test]
+    fn stacked_modal_scrim_only_cuts_out_surfaces_painted_after_it() {
+        let theme = Theme::default();
+        let dlg: Element<Msg> = crate::shell::dialog("Tall", "Body").action("OK", Msg::Press(0)).into();
+        let kb: Element<Msg> = crate::keyboard::Keyboard::new("Name", "").view(|_| Msg::Back);
+        let page: Element<Msg> = shelled(
+            crate::shell::page("p")
+                .body(button("Open").on_press(Msg::Press(0)))
+                .overlay(Some(dlg))
+                .overlay(Some(kb))
+                .into(),
+        );
+        let l = lay(&page, 960.0, 720.0);
+        let screen = l.nodes[0].rect;
+        let mut rt = Runtime::new();
+        // Settle both modals' entrance animations.
+        rt.step(&l, &theme, 0.0, 0.016);
+        let occluders = rt.modal_occluders(&l, screen, &theme, 5.0);
+        assert_eq!(occluders.len(), 2, "both settled modals report opaque surfaces");
+        let scrims: Vec<usize> =
+            l.nodes.iter().enumerate().filter_map(|(i, n)| matches!(n.el.widget, Widget::Scrim).then_some(i)).collect();
+        assert_eq!(scrims.len(), 2);
+        let (dlg_surface_idx, dlg_rect) = (occluders[0].1, occluders[0].2);
+        let (kb_surface_idx, kb_rect) = (occluders[1].1, occluders[1].2);
+        assert!(scrims[0] < dlg_surface_idx && dlg_surface_idx < scrims[1] && scrims[1] < kb_surface_idx);
+        // The upper keyboard scrim must not cut out the earlier dialog surface,
+        // and the keyboard's rounded bottom corners must stay outside its cutout.
+        assert_eq!(scrim_cutout(&occluders, scrims[1], l.nodes[scrims[1]].rect), Some(kb_rect));
+        assert_ne!(scrim_cutout(&occluders, scrims[1], l.nodes[scrims[1]].rect), Some(dlg_rect));
+        assert!(kb_rect.bottom() < screen.bottom() - 10.0, "rounded bottom corners stay outside cutout");
+
+        // Carousel cards inside a modal are drawn transformed and must not act as screen-space occluders.
+        let cards = (0..3u8).map(|i| crate::widgets::card(text(format!("{i}"))).on_press(Msg::Press(i))).collect();
+        let modal_carousel: Element<Msg> = stack([carousel(0, cards, Msg::Tab)]).fill().modal();
+        let page2: Element<Msg> =
+            shelled(crate::shell::page("p").body(button("Open")).overlay(Some(modal_carousel)).into());
+        let l2 = lay(&page2, 960.0, 720.0);
+        rt.step(&l2, &theme, 0.0, 0.016);
+        assert!(rt.modal_occluders(&l2, l2.nodes[0].rect, &theme, 5.0).is_empty());
+
+        let lv3 = Widget::Surface {
+            color: None,
+            role: crate::theme::Role::Surface,
+            radius: 28.0,
+            elevation: 3,
+            border: false,
+        };
+        let lv3_margin = widget_paint_margin(&lv3, &theme).unwrap();
+        assert!(lv3_margin >= theme.elevation.level(3).spread * 1.35, "covers level-3 shadow reach");
+        assert_eq!(widget_paint_margin(&Widget::Custom(std::rc::Rc::new(|_, _, _| {})), &theme), None);
     }
 }

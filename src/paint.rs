@@ -11,7 +11,182 @@
 use crate::platform::fonts::{Fonts, Weight};
 use crate::theme::{alpha, ColorScheme, Theme};
 use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
-use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
+
+/// Shared 128×128 procedural shape atlas (antialiased disc + white center texel,
+/// soft shadow disc, radial glow disc, 5-pointed rounded star) so rectangles,
+/// rounded rects, outlines, shadows, circles, rings, lines, triangles and glows
+/// batch into a single `RL_QUADS` texture stream.
+const ATLAS_SIZE: usize = 128;
+const ATLAS_F: f32 = ATLAS_SIZE as f32;
+const DISC_R: f32 = 29.0;
+const DISC_SPAN: f32 = 30.5;
+const STAR_R: f32 = 28.0;
+const STAR_SPAN: f32 = 30.0;
+const WHITE_UV: f32 = 32.0 / ATLAS_F;
+
+struct ShapeAtlas {
+    tex: ffi::Texture2D,
+}
+
+fn star_polygon(cx: f32, cy: f32, radius: f32) -> Vec<(f32, f32)> {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let inner = radius * 0.5;
+    let round = radius * 0.16;
+    let step = TAU / 10.0;
+    let tip = (radius, 0.0);
+    let valley = (inner * step.cos(), inner * step.sin());
+    let (ex, ey) = (valley.0 - tip.0, valley.1 - tip.1);
+    let half = (ey.abs() / (ex * ex + ey * ey).sqrt()).asin();
+    let center = radius - round / half.sin();
+    let sweep = FRAC_PI_2 - half;
+    let arc = 4;
+    let mut points = Vec::with_capacity(5 * (arc + 2));
+    for index in 0..5 {
+        let angle = index as f32 * TAU / 5.0 - FRAC_PI_2;
+        let (ox, oy) = (cx + angle.cos() * center, cy + angle.sin() * center);
+        for k in 0..=arc {
+            let theta = angle - sweep + 2.0 * sweep * k as f32 / arc as f32;
+            points.push((ox + theta.cos() * round, oy + theta.sin() * round));
+        }
+        let between = angle + PI / 5.0;
+        points.push((cx + between.cos() * inner, cy + between.sin() * inner));
+    }
+    points
+}
+
+fn polygon_sdf(x: f32, y: f32, pts: &[(f32, f32)]) -> f32 {
+    let mut inside = false;
+    let mut min_sq = f32::INFINITY;
+    let n = pts.len();
+    for i in 0..n {
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[(i + 1) % n];
+        if (ay > y) != (by > y) {
+            let ix = ax + (y - ay) * (bx - ax) / (by - ay);
+            if x < ix {
+                inside = !inside;
+            }
+        }
+        let (dx, dy) = (bx - ax, by - ay);
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq > 1e-12 { (((x - ax) * dx + (y - ay) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+        let d_sq = (x - (ax + dx * t)).powi(2) + (y - (ay + dy * t)).powi(2);
+        if d_sq < min_sq {
+            min_sq = d_sq;
+        }
+    }
+    let dist = min_sq.sqrt();
+    if inside {
+        -dist
+    } else {
+        dist
+    }
+}
+
+fn shape_atlas_pixels() -> Vec<Color> {
+    let star_pts = star_polygon(96.0, 96.0, STAR_R);
+    let mut pixels = vec![Color { r: 255, g: 255, b: 255, a: 0 }; ATLAS_SIZE * ATLAS_SIZE];
+    for py in 0..ATLAS_SIZE {
+        let row = py * ATLAS_SIZE;
+        let fy = py as f32 + 0.5;
+        for px in 0..ATLAS_SIZE {
+            let fx = px as f32 + 0.5;
+            let cov = if px < 64 && py < 64 {
+                // Tile (0, 0): crisp antialiased disc centered at (32, 32), R = 29.
+                let d = (fx - 32.0).hypot(fy - 32.0) - DISC_R;
+                (0.5 - d).clamp(0.0, 1.0)
+            } else if px >= 64 && py < 64 {
+                // Tile (1, 0): soft drop shadow disc centered at (96, 32), fade 14..30.
+                let d = (fx - 96.0).hypot(fy - 32.0);
+                let t = ((d - 14.0) / 16.0).clamp(0.0, 1.0);
+                (1.0 - t) * (1.0 - t)
+            } else if px < 64 && py >= 64 {
+                // Tile (0, 1): linear radial glow centered at (32, 96), fade 0..30.
+                let t = ((fx - 32.0).hypot(fy - 96.0) / 30.0).clamp(0.0, 1.0);
+                1.0 - t
+            } else {
+                // Tile (1, 1): antialiased 5-pointed rounded star centered at (96, 96), R = 28.
+                (0.5 - polygon_sdf(fx, fy, &star_pts)).clamp(0.0, 1.0)
+            };
+            pixels[row + px].a = (cov * 255.0).round() as u8;
+        }
+    }
+    pixels
+}
+
+impl ShapeAtlas {
+    fn new() -> Self {
+        if !unsafe { ffi::IsWindowReady() } {
+            return Self { tex: ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 } };
+        }
+        let mut pixels = shape_atlas_pixels();
+        let image = ffi::Image {
+            data: pixels.as_mut_ptr().cast(),
+            width: ATLAS_SIZE as i32,
+            height: ATLAS_SIZE as i32,
+            mipmaps: 1,
+            format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+        };
+        let tex = unsafe {
+            let tex = ffi::LoadTextureFromImage(image);
+            if tex.id != 0 {
+                ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
+            }
+            tex
+        };
+        Self { tex }
+    }
+
+    fn emit_quad(x0: f32, y0: f32, x1: f32, y1: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
+        unsafe {
+            ffi::rlTexCoord2f(u0, v0);
+            ffi::rlVertex2f(x0, y0);
+            ffi::rlTexCoord2f(u0, v1);
+            ffi::rlVertex2f(x0, y1);
+            ffi::rlTexCoord2f(u1, v1);
+            ffi::rlVertex2f(x1, y1);
+            ffi::rlTexCoord2f(u1, v0);
+            ffi::rlVertex2f(x1, y0);
+        }
+    }
+
+    fn draw_9slice(&self, xs: [f32; 4], ys: [f32; 4], us: [f32; 4], vs: [f32; 4], c: Color, skip_center: bool) {
+        unsafe {
+            ffi::rlSetTexture(self.tex.id);
+            ffi::rlBegin(ffi::RL_QUADS as i32);
+            ffi::rlNormal3f(0.0, 0.0, 1.0);
+            ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+            for iy in 0..3 {
+                let (y0, y1) = (ys[iy], ys[iy + 1]);
+                if y1 <= y0 + 0.01 {
+                    continue;
+                }
+                for ix in 0..3 {
+                    if skip_center && ix == 1 && iy == 1 {
+                        continue;
+                    }
+                    let (x0, x1) = (xs[ix], xs[ix + 1]);
+                    if x1 <= x0 + 0.01 {
+                        continue;
+                    }
+                    Self::emit_quad(x0, y0, x1, y1, us[ix], vs[iy], us[ix + 1], vs[iy + 1]);
+                }
+            }
+            ffi::rlEnd();
+            ffi::rlSetTexture(0);
+        }
+    }
+}
+
+impl Drop for ShapeAtlas {
+    fn drop(&mut self) {
+        if self.tex.id != 0 {
+            unsafe { ffi::UnloadTexture(self.tex) };
+        }
+    }
+}
 
 /// Logical units along the screen's short side.
 pub const SHORT_SIDE: f32 = 720.0;
@@ -136,10 +311,15 @@ pub struct Painter {
     pub origin: (f32, f32),
     /// Active clip rectangles in logical units, innermost last.
     clips: Vec<crate::geom::Rect>,
-    /// Off-screen pictures by owner and slot, and those used this frame.
-    targets: std::collections::HashMap<(u64, usize), Target>,
-    targets_used: std::collections::HashSet<(u64, usize)>,
-    widths: std::collections::HashMap<(String, u32, Weight), f32>,
+    /// Off-screen pictures by `(owner, key)`, those used/prepared this frame, and active owners.
+    targets: HashMap<(u64, u64), Target>,
+    targets_used: HashSet<(u64, u64)>,
+    targets_prepared: HashSet<(u64, u64)>,
+    targets_owners: HashSet<u64>,
+    widths: HashMap<(u32, Weight), HashMap<String, f32>>,
+    widths_count: usize,
+    cstr: Vec<u8>,
+    shapes: std::cell::RefCell<Option<ShapeAtlas>>,
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
@@ -147,7 +327,9 @@ fn v2(x: f32, y: f32) -> Vector2 {
 }
 
 fn segments(radius_px: f32) -> i32 {
-    ((radius_px / 2.0).ceil() as i32).clamp(4, 24)
+    // Keep >= 4: raylib treats segments < 4 in DrawRectangleRoundedLinesEx as
+    // auto-tessellation (12–20+ segments per corner).
+    ((radius_px * 0.25).ceil() as i32).clamp(4, 5)
 }
 
 impl Measure for Painter {
@@ -172,12 +354,28 @@ impl Painter {
             opacity: 1.0,
             origin: (0.0, 0.0),
             clips: Vec::new(),
-            targets: std::collections::HashMap::new(),
-            targets_used: std::collections::HashSet::new(),
-            widths: std::collections::HashMap::new(),
+            targets: HashMap::new(),
+            targets_used: HashSet::new(),
+            targets_prepared: HashSet::new(),
+            targets_owners: HashSet::new(),
+            widths: HashMap::new(),
+            widths_count: 0,
+            cstr: Vec::with_capacity(128),
+            shapes: std::cell::RefCell::new(None),
         };
         p.resize();
         p
+    }
+
+    fn with_atlas<R>(&self, f: impl FnOnce(&ShapeAtlas) -> R) -> Option<R> {
+        let mut slot = self.shapes.borrow_mut();
+        let atlas = slot.get_or_insert_with(ShapeAtlas::new);
+        (atlas.tex.id != 0).then(|| f(atlas))
+    }
+
+    fn clear_widths(&mut self) {
+        self.widths.clear();
+        self.widths_count = 0;
     }
 
     pub fn colors(&self) -> ColorScheme {
@@ -196,7 +394,7 @@ impl Painter {
         if (scale - self.scale).abs() > 1e-4 || (dpi - self.dpi).abs() > 1e-4 {
             // Glyphs are rasterized for one pixel size; a new scale needs new atlases.
             self.fonts.clear();
-            self.widths.clear();
+            self.clear_widths();
         }
         self.scale = scale;
         self.dpi = dpi;
@@ -207,8 +405,9 @@ impl Painter {
 
     /// Call before each frame: rebuilds font atlases that lack characters seen since.
     pub fn begin_frame(&mut self) {
+        self.targets_prepared.clear();
         if self.fonts.rebuild_if_needed() {
-            self.widths.clear();
+            self.clear_widths();
         }
     }
 
@@ -246,13 +445,69 @@ impl Painter {
             return;
         }
         let r = self.rec(x, y, w, h);
-        unsafe {
-            if radius <= 0.0 {
-                ffi::DrawRectangleRec(r, c);
-            } else {
-                let roundness = (2.0 * radius / w.min(h)).min(1.0);
-                ffi::DrawRectangleRounded(r, roundness, segments(radius * self.scale), c);
+        let rad = (radius * self.scale).min(r.width * 0.5).min(r.height * 0.5);
+        if rad <= 1.5 {
+            if self
+                .with_atlas(|atlas| unsafe {
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+                    ShapeAtlas::emit_quad(
+                        r.x,
+                        r.y,
+                        r.x + r.width,
+                        r.y + r.height,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                    );
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_none()
+            {
+                unsafe { ffi::DrawRectangleRec(r, c) };
             }
+            return;
+        }
+        if rad <= 48.0
+            && self
+                .with_atlas(|atlas| unsafe {
+                    // 7-quad rounded rect: 3 top (corners + edge), 1 solid middle band, 3 bottom.
+                    let pad = rad * ((DISC_SPAN - DISC_R) / DISC_R);
+                    let u0 = (32.0 - DISC_SPAN) / ATLAS_F;
+                    let u1 = (32.0 + DISC_SPAN) / ATLAS_F;
+                    let (x0, x1, x2, x3) = (r.x - pad, r.x + rad, r.x + r.width - rad, r.x + r.width + pad);
+                    let (y0, y1, y2, y3) = (r.y - pad, r.y + rad, r.y + r.height - rad, r.y + r.height + pad);
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+                    ShapeAtlas::emit_quad(x0, y0, x1, y1, u0, u0, WHITE_UV, WHITE_UV);
+                    if x2 > x1 + 0.01 {
+                        ShapeAtlas::emit_quad(x1, y0, x2, y1, WHITE_UV, u0, WHITE_UV, WHITE_UV);
+                    }
+                    ShapeAtlas::emit_quad(x2, y0, x3, y1, WHITE_UV, u0, u1, WHITE_UV);
+                    if y2 > y1 + 0.01 {
+                        ShapeAtlas::emit_quad(r.x, y1, r.x + r.width, y2, WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV);
+                    }
+                    ShapeAtlas::emit_quad(x0, y2, x1, y3, u0, WHITE_UV, WHITE_UV, u1);
+                    if x2 > x1 + 0.01 {
+                        ShapeAtlas::emit_quad(x1, y2, x2, y3, WHITE_UV, WHITE_UV, WHITE_UV, u1);
+                    }
+                    ShapeAtlas::emit_quad(x2, y2, x3, y3, WHITE_UV, WHITE_UV, u1, u1);
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_some()
+        {
+            return;
+        }
+        unsafe {
+            let roundness = (2.0 * radius / w.min(h)).min(1.0);
+            ffi::DrawRectangleRounded(r, roundness, segments(radius * self.scale), c);
         }
     }
 
@@ -268,7 +523,103 @@ impl Painter {
     /// An outline drawn inside the rectangle's bounds.
     pub fn outline(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, thick: f32, c: Color) {
         let c = self.tint(c);
-        if c.a == 0 || w <= thick || h <= thick {
+        if c.a == 0 || w <= thick || h <= thick || thick <= 0.0 {
+            return;
+        }
+        let r = self.rec(x, y, w, h);
+        let tp = thick * self.scale;
+        let ro = (radius * self.scale).min(r.width * 0.5).min(r.height * 0.5);
+        if ro <= 1.5
+            && self
+                .with_atlas(|atlas| unsafe {
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+                    ShapeAtlas::emit_quad(r.x, r.y, r.x + r.width, r.y + tp, WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV);
+                    ShapeAtlas::emit_quad(
+                        r.x,
+                        r.y + r.height - tp,
+                        r.x + r.width,
+                        r.y + r.height,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                    );
+                    ShapeAtlas::emit_quad(
+                        r.x,
+                        r.y + tp,
+                        r.x + tp,
+                        r.y + r.height - tp,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                    );
+                    ShapeAtlas::emit_quad(
+                        r.x + r.width - tp,
+                        r.y + tp,
+                        r.x + r.width,
+                        r.y + r.height - tp,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                        WHITE_UV,
+                    );
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_some()
+        {
+            return;
+        }
+        if ro >= tp
+            && self
+                .with_atlas(|atlas| unsafe {
+                    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+                    let ri = ro - tp;
+                    let segs = ((ro * 0.25).ceil() as usize).clamp(4, 6);
+                    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.width, r.y + r.height);
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlTexCoord2f(WHITE_UV, WHITE_UV);
+                    ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+                    if x1 - x0 > 2.0 * ro + 0.01 {
+                        ShapeAtlas::emit_quad(x0 + ro, y0, x1 - ro, y0 + tp, WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV);
+                        ShapeAtlas::emit_quad(x0 + ro, y1 - tp, x1 - ro, y1, WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV);
+                    }
+                    if y1 - y0 > 2.0 * ro + 0.01 {
+                        ShapeAtlas::emit_quad(x0, y0 + ro, x0 + tp, y1 - ro, WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV);
+                        ShapeAtlas::emit_quad(x1 - tp, y0 + ro, x1, y1 - ro, WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV);
+                    }
+                    let corners = [
+                        (x0 + ro, y0 + ro, PI, 3.0 * FRAC_PI_2),
+                        (x1 - ro, y0 + ro, 3.0 * FRAC_PI_2, TAU),
+                        (x1 - ro, y1 - ro, 0.0, FRAC_PI_2),
+                        (x0 + ro, y1 - ro, FRAC_PI_2, PI),
+                    ];
+                    for (cx, cy, a_start, a_end) in corners {
+                        let step = (a_end - a_start) / segs as f32;
+                        let mut c0 = a_start.cos();
+                        let mut s0 = a_start.sin();
+                        for i in 1..=segs {
+                            let a = a_start + step * i as f32;
+                            let (c1, s1) = (a.cos(), a.sin());
+                            ffi::rlVertex2f(cx + c0 * ri, cy + s0 * ri);
+                            ffi::rlVertex2f(cx + c1 * ri, cy + s1 * ri);
+                            ffi::rlVertex2f(cx + c1 * ro, cy + s1 * ro);
+                            ffi::rlVertex2f(cx + c0 * ro, cy + s0 * ro);
+                            c0 = c1;
+                            s0 = s1;
+                        }
+                    }
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_some()
+        {
             return;
         }
         let t = thick;
@@ -285,9 +636,49 @@ impl Painter {
         }
     }
 
-    /// A soft drop shadow from stacked translucent rounded rectangles.
+    /// A soft drop shadow from a single 9-slice blurred atlas texture.
     pub fn shadow(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: f32, strength: f32) {
-        if spread <= 0.0 || strength <= 0.0 {
+        self.shadow_inner(x, y, w, h, radius, spread, strength, false);
+    }
+
+    /// Like [`Painter::shadow`], omitting the center quad when `opaque_cover`
+    /// guarantees an opaque fill will immediately cover the interior.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_under_opaque(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        spread: f32,
+        strength: f32,
+        opaque_cover: bool,
+    ) {
+        self.shadow_inner(x, y, w, h, radius, spread, strength, opaque_cover && self.opacity >= 0.99);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_inner(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: f32, strength: f32, skip_center: bool) {
+        if spread <= 0.0 || strength <= 0.0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let c = self.tint(alpha(self.theme.colors.shadow, (strength * 0.62).min(1.0)));
+        if c.a == 0 {
+            return;
+        }
+        let r = self.rec(x - spread, y - spread + spread * 0.35, w + spread * 2.0, h + spread * 2.0);
+        let corner = ((radius + spread) * self.scale).min(r.width * 0.5).min(r.height * 0.5);
+        if self
+            .with_atlas(|atlas| {
+                let xs = [r.x, r.x + corner, r.x + r.width - corner, r.x + r.width];
+                let ys = [r.y, r.y + corner, r.y + r.height - corner, r.y + r.height];
+                let us = [66.0 / ATLAS_F, 96.0 / ATLAS_F, 96.0 / ATLAS_F, 126.0 / ATLAS_F];
+                let vs = [2.0 / ATLAS_F, 32.0 / ATLAS_F, 32.0 / ATLAS_F, 62.0 / ATLAS_F];
+                atlas.draw_9slice(xs, ys, us, vs, c, skip_center);
+            })
+            .is_some()
+        {
             return;
         }
         let steps = 5;
@@ -307,47 +698,232 @@ impl Painter {
     }
 
     pub fn gradient_v(&self, x: f32, y: f32, w: f32, h: f32, top: Color, bottom: Color) {
-        let s = self.scale;
-        let (x, y, top, bottom) = (x + self.origin.0, y + self.origin.1, self.tint(top), self.tint(bottom));
-        unsafe {
-            ffi::DrawRectangleGradientV(
-                (x * s) as i32,
-                (y * s) as i32,
-                (w * s).ceil() as i32,
-                (h * s).ceil() as i32,
-                top,
-                bottom,
-            )
-        };
+        let (top, bottom) = (self.tint(top), self.tint(bottom));
+        if w <= 0.0 || h <= 0.0 || (top.a == 0 && bottom.a == 0) {
+            return;
+        }
+        let r = self.rec(x, y, w, h);
+        if self
+            .with_atlas(|atlas| unsafe {
+                ffi::rlSetTexture(atlas.tex.id);
+                ffi::rlBegin(ffi::RL_QUADS as i32);
+                ffi::rlNormal3f(0.0, 0.0, 1.0);
+                ffi::rlTexCoord2f(WHITE_UV, WHITE_UV);
+                ffi::rlColor4ub(top.r, top.g, top.b, top.a);
+                ffi::rlVertex2f(r.x, r.y);
+                ffi::rlColor4ub(bottom.r, bottom.g, bottom.b, bottom.a);
+                ffi::rlVertex2f(r.x, r.y + r.height);
+                ffi::rlVertex2f(r.x + r.width, r.y + r.height);
+                ffi::rlColor4ub(top.r, top.g, top.b, top.a);
+                ffi::rlVertex2f(r.x + r.width, r.y);
+                ffi::rlEnd();
+                ffi::rlSetTexture(0);
+            })
+            .is_none()
+        {
+            unsafe {
+                ffi::DrawRectangleGradientV(
+                    r.x as i32,
+                    r.y as i32,
+                    r.width.ceil() as i32,
+                    r.height.ceil() as i32,
+                    top,
+                    bottom,
+                );
+            }
+        }
     }
 
     pub fn circle(&self, cx: f32, cy: f32, r: f32, c: Color) {
         let c = self.tint(c);
-        if c.a > 0 {
-            unsafe { ffi::DrawCircleV(self.p(cx, cy), r * self.scale, c) };
+        if c.a == 0 || r <= 0.0 {
+            return;
         }
+        let center = self.p(cx, cy);
+        let rp = r * self.scale;
+        if rp <= 48.0
+            && self
+                .with_atlas(|atlas| unsafe {
+                    let e = rp * (DISC_SPAN / DISC_R);
+                    let u0 = (32.0 - DISC_SPAN) / ATLAS_F;
+                    let u1 = (32.0 + DISC_SPAN) / ATLAS_F;
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+                    ShapeAtlas::emit_quad(center.x - e, center.y - e, center.x + e, center.y + e, u0, u0, u1, u1);
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_some()
+        {
+            return;
+        }
+        let segs = (rp * 0.12).clamp(24.0, 48.0) as i32;
+        unsafe { ffi::DrawCircleSector(center, rp, 0.0, 360.0, segs, c) };
     }
 
     /// A disc fading from `inner` at the center to `outer` at the rim.
     pub fn circle_gradient(&self, cx: f32, cy: f32, r: f32, inner: Color, outer: Color) {
-        let c = self.p(cx, cy);
-        unsafe { ffi::DrawCircleGradient(c, r * self.scale, self.tint(inner), self.tint(outer)) };
+        let center = self.p(cx, cy);
+        let rp = r * self.scale;
+        let inner = self.tint(inner);
+        let outer = self.tint(outer);
+        if outer.a == 0
+            && inner.a > 0
+            && rp > 0.0
+            && rp <= 200.0
+            && self
+                .with_atlas(|atlas| unsafe {
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlColor4ub(inner.r, inner.g, inner.b, inner.a);
+                    ShapeAtlas::emit_quad(
+                        center.x - rp,
+                        center.y - rp,
+                        center.x + rp,
+                        center.y + rp,
+                        2.0 / ATLAS_F,
+                        66.0 / ATLAS_F,
+                        62.0 / ATLAS_F,
+                        126.0 / ATLAS_F,
+                    );
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_some()
+        {
+            return;
+        }
+        if rp > 200.0 && (inner.a > 0 || outer.a > 0) {
+            const SEGS: usize = 16;
+            unsafe {
+                ffi::rlSetTexture(ffi::rlGetTextureIdDefault());
+                ffi::rlBegin(ffi::RL_QUADS as i32);
+                ffi::rlNormal3f(0.0, 0.0, 1.0);
+                ffi::rlTexCoord2f(0.0, 0.0);
+                for i in 0..SEGS {
+                    let a0 = std::f32::consts::TAU * i as f32 / SEGS as f32;
+                    let a1 = std::f32::consts::TAU * (i + 1) as f32 / SEGS as f32;
+                    ffi::rlColor4ub(inner.r, inner.g, inner.b, inner.a);
+                    ffi::rlVertex2f(center.x, center.y);
+                    ffi::rlVertex2f(center.x, center.y);
+                    ffi::rlColor4ub(outer.r, outer.g, outer.b, outer.a);
+                    ffi::rlVertex2f(center.x + a1.cos() * rp, center.y + a1.sin() * rp);
+                    ffi::rlVertex2f(center.x + a0.cos() * rp, center.y + a0.sin() * rp);
+                }
+                ffi::rlEnd();
+                ffi::rlSetTexture(0);
+            }
+            return;
+        }
+        unsafe { ffi::DrawCircleGradient(center, rp, inner, outer) };
+    }
+
+    /// A five-pointed softly-rounded star from Tile (1, 1) of `ShapeAtlas`.
+    pub(crate) fn star(&self, cx: f32, cy: f32, r: f32, c: Color) -> bool {
+        let c = self.tint(c);
+        if c.a == 0 || r <= 0.0 {
+            return true;
+        }
+        let rp = r * self.scale;
+        if rp > 42.0 {
+            return false;
+        }
+        let center = self.p(cx, cy);
+        self.with_atlas(|atlas| unsafe {
+            let e = rp * (STAR_SPAN / STAR_R);
+            let u0 = (96.0 - STAR_SPAN) / ATLAS_F;
+            let u1 = (96.0 + STAR_SPAN) / ATLAS_F;
+            ffi::rlSetTexture(atlas.tex.id);
+            ffi::rlBegin(ffi::RL_QUADS as i32);
+            ffi::rlNormal3f(0.0, 0.0, 1.0);
+            ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+            ShapeAtlas::emit_quad(center.x - e, center.y - e, center.x + e, center.y + e, u0, u0, u1, u1);
+            ffi::rlEnd();
+            ffi::rlSetTexture(0);
+        })
+        .is_some()
     }
 
     /// An arc between angles in degrees, 0° pointing right and growing clockwise.
     pub fn ring(&self, cx: f32, cy: f32, inner: f32, outer: f32, start: f32, end: f32, c: Color) {
         let c = self.tint(c);
-        if c.a == 0 {
+        if c.a == 0 || (end - start).abs() < 1e-4 {
             return;
         }
-        let segs = (((end - start).abs() / 6.0).ceil() as i32).max(8);
-        unsafe { ffi::DrawRing(self.p(cx, cy), inner * self.scale, outer * self.scale, start, end, segs, c) };
+        let center = self.p(cx, cy);
+        let ri = inner.max(0.0) * self.scale;
+        let ro = outer.max(0.0) * self.scale;
+        let segs = (((end - start).abs() / 18.0).ceil() as usize).clamp(8, 20);
+        if self
+            .with_atlas(|atlas| unsafe {
+                let (a_start, a_end) = if start <= end {
+                    (start.to_radians(), end.to_radians())
+                } else {
+                    (end.to_radians(), start.to_radians())
+                };
+                let step = (a_end - a_start) / segs as f32;
+                let mut c0 = a_start.cos();
+                let mut s0 = a_start.sin();
+                ffi::rlSetTexture(atlas.tex.id);
+                ffi::rlBegin(ffi::RL_QUADS as i32);
+                ffi::rlNormal3f(0.0, 0.0, 1.0);
+                ffi::rlTexCoord2f(WHITE_UV, WHITE_UV);
+                ffi::rlColor4ub(c.r, c.g, c.b, c.a);
+                for i in 1..=segs {
+                    let a = a_start + step * i as f32;
+                    let (c1, s1) = (a.cos(), a.sin());
+                    ffi::rlVertex2f(center.x + c0 * ri, center.y + s0 * ri);
+                    ffi::rlVertex2f(center.x + c1 * ri, center.y + s1 * ri);
+                    ffi::rlVertex2f(center.x + c1 * ro, center.y + s1 * ro);
+                    ffi::rlVertex2f(center.x + c0 * ro, center.y + s0 * ro);
+                    c0 = c1;
+                    s0 = s1;
+                }
+                ffi::rlEnd();
+                ffi::rlSetTexture(0);
+            })
+            .is_none()
+        {
+            unsafe { ffi::DrawRing(center, ri, ro, start, end, segs as i32, c) };
+        }
     }
 
     pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, thick: f32, c: Color) {
-        unsafe { ffi::DrawLineEx(self.p(x1, y1), self.p(x2, y2), thick * self.scale, self.tint(c)) };
+        let col = self.tint(c);
+        if col.a == 0 || thick <= 0.0 {
+            return;
+        }
+        let a = self.p(x1, y1);
+        let b = self.p(x2, y2);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = dx.hypot(dy);
+        let tp = thick * self.scale;
+        if len > 1e-4
+            && self
+                .with_atlas(|atlas| unsafe {
+                    let scale = tp * 0.5 / len;
+                    let (nx, ny) = (-dy * scale, dx * scale);
+                    ffi::rlSetTexture(atlas.tex.id);
+                    ffi::rlBegin(ffi::RL_QUADS as i32);
+                    ffi::rlNormal3f(0.0, 0.0, 1.0);
+                    ffi::rlTexCoord2f(WHITE_UV, WHITE_UV);
+                    ffi::rlColor4ub(col.r, col.g, col.b, col.a);
+                    ffi::rlVertex2f(a.x - nx, a.y - ny);
+                    ffi::rlVertex2f(a.x + nx, a.y + ny);
+                    ffi::rlVertex2f(b.x + nx, b.y + ny);
+                    ffi::rlVertex2f(b.x - nx, b.y - ny);
+                    ffi::rlEnd();
+                    ffi::rlSetTexture(0);
+                })
+                .is_none()
+        {
+            unsafe { ffi::DrawLineEx(a, b, tp, col) };
+        }
         // Round caps keep thick strokes from looking cut off.
-        if thick >= 2.0 {
+        if thick >= 2.0 && tp >= 3.5 {
             self.circle(x1, y1, thick / 2.0, c);
             self.circle(x2, y2, thick / 2.0, c);
         }
@@ -355,17 +931,64 @@ impl Painter {
 
     /// A filled triangle; the vertex order does not matter.
     pub fn triangle(&self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: Color) {
+        let col = self.tint(color);
+        if col.a == 0 {
+            return;
+        }
         let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
         let (b, c) = if cross > 0.0 { (c, b) } else { (b, c) };
-        unsafe { ffi::DrawTriangle(self.p(a.0, a.1), self.p(b.0, b.1), self.p(c.0, c.1), self.tint(color)) };
+        let (pa, pb, pc) = (self.p(a.0, a.1), self.p(b.0, b.1), self.p(c.0, c.1));
+        if self
+            .with_atlas(|atlas| unsafe {
+                ffi::rlSetTexture(atlas.tex.id);
+                ffi::rlBegin(ffi::RL_QUADS as i32);
+                ffi::rlNormal3f(0.0, 0.0, 1.0);
+                ffi::rlTexCoord2f(WHITE_UV, WHITE_UV);
+                ffi::rlColor4ub(col.r, col.g, col.b, col.a);
+                ffi::rlVertex2f(pa.x, pa.y);
+                ffi::rlVertex2f(pb.x, pb.y);
+                ffi::rlVertex2f(pc.x, pc.y);
+                ffi::rlVertex2f(pc.x, pc.y);
+                ffi::rlEnd();
+                ffi::rlSetTexture(0);
+            })
+            .is_none()
+        {
+            unsafe { ffi::DrawTriangle(pa, pb, pc, col) };
+        }
     }
 
     /// A rectangle of size (w, h) centered on (cx, cy), rotated by `deg`.
     pub fn rect_rot(&self, cx: f32, cy: f32, w: f32, h: f32, deg: f32, c: Color) {
+        let col = self.tint(c);
+        if col.a == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
         let s = self.scale;
-        let (cx, cy) = (cx + self.origin.0, cy + self.origin.1);
-        let r = Rectangle { x: cx * s, y: cy * s, width: w * s, height: h * s };
-        unsafe { ffi::DrawRectanglePro(r, v2(w * s / 2.0, h * s / 2.0), deg, self.tint(c)) };
+        let center = self.p(cx, cy);
+        if self
+            .with_atlas(|atlas| unsafe {
+                let (hw, hh) = (w * s * 0.5, h * s * 0.5);
+                let (sin, cos) = deg.to_radians().sin_cos();
+                let (ux, uy) = (cos * hw, sin * hw);
+                let (vx, vy) = (-sin * hh, cos * hh);
+                ffi::rlSetTexture(atlas.tex.id);
+                ffi::rlBegin(ffi::RL_QUADS as i32);
+                ffi::rlNormal3f(0.0, 0.0, 1.0);
+                ffi::rlTexCoord2f(WHITE_UV, WHITE_UV);
+                ffi::rlColor4ub(col.r, col.g, col.b, col.a);
+                ffi::rlVertex2f(center.x - ux - vx, center.y - uy - vy);
+                ffi::rlVertex2f(center.x - ux + vx, center.y - uy + vy);
+                ffi::rlVertex2f(center.x + ux + vx, center.y + uy + vy);
+                ffi::rlVertex2f(center.x + ux - vx, center.y + uy - vy);
+                ffi::rlEnd();
+                ffi::rlSetTexture(0);
+            })
+            .is_none()
+        {
+            let r = Rectangle { x: center.x, y: center.y, width: w * s, height: h * s };
+            unsafe { ffi::DrawRectanglePro(r, v2(w * s / 2.0, h * s / 2.0), deg, col) };
+        }
     }
 
     /// Restricts drawing to the rectangle, within any enclosing clip, until [`Painter::pop_clip`].
@@ -400,29 +1023,37 @@ impl Painter {
         self.fonts.face(weight, px)
     }
 
-    fn cstring(text: &str) -> CString {
-        CString::new(text.replace('\0', "")).unwrap_or_default()
+    fn fill_cstr(&mut self, text: &str) -> *const std::ffi::c_char {
+        self.cstr.clear();
+        if text.as_bytes().contains(&0) {
+            self.cstr.extend(text.bytes().filter(|&b| b != 0));
+        } else {
+            self.cstr.extend_from_slice(text.as_bytes());
+        }
+        self.cstr.push(0);
+        self.cstr.as_ptr().cast()
     }
 
     pub fn measure(&mut self, text: &str, size: f32, weight: Weight) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let key = (text.to_string(), size.to_bits(), weight);
-        if let Some(w) = self.widths.get(&key) {
+        let bucket = (size.to_bits(), weight);
+        if let Some(w) = self.widths.get(&bucket).and_then(|m| m.get(text)) {
             return *w;
         }
         if self.fonts.ensure(text) {
             // New glyphs: the atlas, and every width measured with it, will be rebuilt.
-            self.widths.clear();
+            self.clear_widths();
         }
         let font = self.face(size, weight);
-        let c = Self::cstring(text);
-        let w = unsafe { ffi::MeasureTextEx(font, c.as_ptr(), size * self.scale, 0.0).x / self.scale };
-        if self.widths.len() > 8192 {
-            self.widths.clear();
+        let ptr = self.fill_cstr(text);
+        let w = unsafe { ffi::MeasureTextEx(font, ptr, size * self.scale, 0.0).x / self.scale };
+        if self.widths_count > 8192 {
+            self.clear_widths();
         }
-        self.widths.insert(key, w);
+        self.widths.entry(bucket).or_default().insert(text.to_string(), w);
+        self.widths_count += 1;
         w
     }
 
@@ -434,16 +1065,16 @@ impl Painter {
         }
         let (x, y) = (x + self.origin.0, y + self.origin.1);
         if self.fonts.ensure(text) {
-            self.widths.clear();
+            self.clear_widths();
         }
         let font = self.face(size, weight);
-        let cs = Self::cstring(text);
+        let ptr = self.fill_cstr(text);
         let s = self.scale;
         unsafe {
             // Whole physical pixels keep glyphs sharp.
             let px = (x * s * self.dpi).round() / self.dpi;
             let py = (y * s * self.dpi).round() / self.dpi;
-            ffi::DrawTextEx(font, cs.as_ptr(), v2(px, py), size * s, 0.0, c);
+            ffi::DrawTextEx(font, ptr, v2(px, py), size * s, 0.0, c);
         }
         self.measure(text, size, weight)
     }
@@ -473,9 +1104,10 @@ impl Painter {
         let Some(middle) = self.fonts.phosphor_middle(weight) else {
             return false;
         };
-        let text = glyph.to_string();
-        let w = self.measure(&text, size, weight);
-        self.text(&text, cx - w / 2.0, cy - size * middle, size, weight, c);
+        let mut buf = [0u8; 4];
+        let text = glyph.encode_utf8(&mut buf);
+        let w = self.measure(text, size, weight);
+        self.text(text, cx - w / 2.0, cy - size * middle, size, weight, c);
         true
     }
 
@@ -503,8 +1135,32 @@ impl Painter {
         px: f32,
         draw: impl FnOnce(&mut Painter),
     ) -> ffi::Texture2D {
+        self.paint_target_cached((key.0, key.1 as u64), w, h, None, origin, px, draw)
+    }
+
+    /// Like [`Painter::paint_target`], but skips repainting when an existing
+    /// picture for `key` already matches `(w, h)` and content signature `sig`.
+    /// Call before `BeginDrawing()` on tile-based GPUs to avoid mid-frame FBO splits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_target_cached(
+        &mut self,
+        key: (u64, u64),
+        w: u32,
+        h: u32,
+        sig: Option<u64>,
+        origin: (f32, f32),
+        px: f32,
+        draw: impl FnOnce(&mut Painter),
+    ) -> ffi::Texture2D {
         self.targets_used.insert(key);
-        let target = match self.targets.remove(&key) {
+        if let Some(s) = sig {
+            if let Some(t) = self.targets.get(&key) {
+                if (t.rt.texture.width, t.rt.texture.height) == (w as i32, h as i32) && t.sig == Some(s) {
+                    return t.rt.texture;
+                }
+            }
+        }
+        let mut target = match self.targets.remove(&key) {
             Some(t) if (t.rt.texture.width, t.rt.texture.height) == (w as i32, h as i32) => t,
             _ => Target::new(w, h),
         };
@@ -531,15 +1187,59 @@ impl Painter {
         }
         (self.scale, self.dpi, self.origin, self.clips, self.opacity) = saved;
         self.apply_clip();
+        target.sig = sig;
         let tex = target.rt.texture;
         self.targets.insert(key, target);
         tex
     }
 
-    /// Lets go of off-screen pictures not painted since the last call.
+    /// Marks `key` as already validated and painted for the current frame by
+    /// `Runtime::prepare_targets`.
+    pub(crate) fn mark_target_prepared(&mut self, key: (u64, u64)) {
+        self.targets_prepared.insert(key);
+    }
+
+    /// Consumes a picture prepared for `key` earlier in the current frame.
+    /// Returns `None` if `prepare_targets` did not run for this frame so
+    /// direct callers of `Runtime::draw` still validate and repaint on demand.
+    pub(crate) fn take_prepared_target(&mut self, key: (u64, u64)) -> Option<ffi::Texture2D> {
+        if self.targets_prepared.remove(&key) {
+            self.targets.get(&key).map(|t| t.rt.texture)
+        } else {
+            None
+        }
+    }
+
+    /// Marks `owner` as active this frame so its cached pictures survive turns
+    /// until the owner leaves the tree.
+    pub(crate) fn keep_target_owner(&mut self, owner: u64) {
+        self.targets_owners.insert(owner);
+    }
+
+    /// Lets go of off-screen pictures not painted since the last call (keeping
+    /// up to 16 cached pictures per active owner that opted into retention).
     pub fn end_targets(&mut self) {
         let used = std::mem::take(&mut self.targets_used);
-        self.targets.retain(|k, _| used.contains(k));
+        self.targets_prepared.clear();
+        let owners = std::mem::take(&mut self.targets_owners);
+        self.targets.retain(|k, _| used.contains(k) || owners.contains(&k.0));
+        // Cap retained off-screen targets per owner so huge carousels stay bounded.
+        let mut counts: HashMap<u64, usize> = HashMap::new();
+        for &(owner, _) in self.targets.keys() {
+            *counts.entry(owner).or_default() += 1;
+        }
+        self.targets.retain(|k, _| {
+            if used.contains(k) {
+                return true;
+            }
+            if let Some(n) = counts.get_mut(&k.0) {
+                if *n > 16 {
+                    *n -= 1;
+                    return false;
+                }
+            }
+            true
+        });
     }
 
     /// A premultiplied picture from [`Painter::paint_target`], `w`×`h`
@@ -557,13 +1257,38 @@ impl Painter {
         opacity: f32,
         distance: f32,
     ) {
+        unsafe { ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32) };
+        self.turned_quads(tex, cx, cy, w, h, degrees, opacity, distance);
+        unsafe { ffi::EndBlendMode() };
+    }
+
+    /// Draws a batch of premultiplied turned pictures under one blend-mode switch.
+    pub(crate) fn turned_batch(&self, draw: impl FnOnce(&Painter)) {
+        unsafe { ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32) };
+        draw(self);
+        unsafe { ffi::EndBlendMode() };
+    }
+
+    /// Emits a turned picture assuming `BLEND_ALPHA_PREMULTIPLY` is already active.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn turned_quads(
+        &self,
+        tex: ffi::Texture2D,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        degrees: f32,
+        opacity: f32,
+        distance: f32,
+    ) {
         let a = (opacity * self.opacity).clamp(0.0, 1.0);
         if a <= 0.0 || w <= 0.0 || h <= 0.0 || tex.id == 0 {
             return;
         }
         let (cx, cy) = (cx + self.origin.0, cy + self.origin.1);
         let (sin, cos) = degrees.to_radians().sin_cos();
-        let strips = if degrees.abs() < 0.05 { 1 } else { 14 };
+        let strips = if degrees.abs() < 0.05 { 1 } else { 10 };
         let corner = |u: f32| {
             let x = (u - 0.5) * w;
             let k = distance / (distance + x * sin).max(1e-3);
@@ -572,7 +1297,6 @@ impl Painter {
         let t = (a * 255.0).round() as u8;
         let s = self.scale;
         unsafe {
-            ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32);
             ffi::rlCheckRenderBatchLimit(4 * strips);
             ffi::rlSetTexture(tex.id);
             ffi::rlBegin(ffi::RL_QUADS as i32);
@@ -590,7 +1314,6 @@ impl Painter {
             }
             ffi::rlEnd();
             ffi::rlSetTexture(0);
-            ffi::EndBlendMode();
         }
     }
 
@@ -616,13 +1339,14 @@ impl Painter {
 /// An off-screen picture, let go with its owner.
 pub(crate) struct Target {
     rt: ffi::RenderTexture2D,
+    sig: Option<u64>,
 }
 
 impl Target {
     fn new(w: u32, h: u32) -> Target {
         let rt = unsafe { ffi::LoadRenderTexture(w.max(1) as i32, h.max(1) as i32) };
         unsafe { ffi::SetTextureFilter(rt.texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32) };
-        Target { rt }
+        Target { rt, sig: None }
     }
 }
 
@@ -677,5 +1401,30 @@ mod tests {
         assert!(lines.iter().all(|l| Mono.text_width(l, 10.0, Weight::Regular) <= 50.0), "{lines:?}");
         assert_eq!(lines.concat().replace(' ', ""), "seehttps://gizlet.io/x");
         assert_eq!(fit(&mut Mono, "abc", 30.0, 10.0, Weight::Regular), "abc");
+    }
+
+    #[test]
+    fn shape_atlas_tiles_have_transparent_gutters_and_opaque_centers() {
+        let px = shape_atlas_pixels();
+        let a = |x: usize, y: usize| px[y * ATLAS_SIZE + x].a;
+        // Disc tile (0,0): opaque center, transparent tile edge.
+        assert_eq!(a(32, 32), 255);
+        assert_eq!(a(0, 32), 0);
+        assert_eq!(a(63, 32), 0);
+        // Shadow tile (1,0): opaque center, soft falloff, transparent tile edge.
+        assert_eq!(a(96, 32), 255);
+        assert!(a(96 + 22, 32) > 0 && a(96 + 22, 32) < 255);
+        assert_eq!(a(64, 32), 0);
+        assert_eq!(a(127, 32), 0);
+        // Glow tile (0,1): brightest center, transparent tile edge.
+        assert!(a(32, 96) > 240);
+        assert_eq!(a(32, 64), 0);
+        assert_eq!(a(32, 127), 0);
+        // Star tile (1,1): opaque center, transparent tile edges.
+        assert_eq!(a(96, 96), 255);
+        assert_eq!(a(64, 96), 0);
+        assert_eq!(a(127, 96), 0);
+        assert_eq!(a(96, 64), 0);
+        assert_eq!(a(96, 127), 0);
     }
 }

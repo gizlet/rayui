@@ -230,6 +230,7 @@ pub struct Fonts {
     codepoints: BTreeSet<i32>,
     faces: HashMap<(Weight, u32), ffi::Font>,
     dirty: bool,
+    generation: u64,
 }
 
 impl Fonts {
@@ -238,12 +239,19 @@ impl Fonts {
     pub fn new<'a>(seed: impl IntoIterator<Item = &'a str>) -> Fonts {
         let mut codepoints: BTreeSet<i32> = (32..127).collect();
         codepoints.extend("…·—–“”‘’×°%•←→".chars().map(|c| c as i32));
-        let mut fonts = Fonts { system: RuntimeFonts::discover(), codepoints, faces: HashMap::new(), dirty: false };
+        let mut fonts =
+            Fonts { system: RuntimeFonts::discover(), codepoints, faces: HashMap::new(), dirty: false, generation: 0 };
         for s in seed {
             fonts.ensure(s);
         }
         fonts.dirty = false;
         fonts
+    }
+
+    /// Bumps whenever font atlases are cleared or rebuilt, so cached off-screen
+    /// targets containing text know to repaint.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Where the active face's text is centered, as a fraction of its size
@@ -288,6 +296,9 @@ impl Fonts {
     }
 
     pub fn clear(&mut self) {
+        if !self.faces.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
         for (_, f) in self.faces.drain() {
             unsafe { ffi::UnloadFont(f) };
         }

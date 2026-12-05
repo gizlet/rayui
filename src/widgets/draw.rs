@@ -56,8 +56,9 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::Surface { color, role, radius, elevation, border } => {
             let sh = p.theme.elevation.level(*elevation);
-            p.shadow(r.x, r.y, r.w, r.h, *radius, sh.spread, sh.strength);
-            p.rect(r.x, r.y, r.w, r.h, *radius, color.unwrap_or(c.role(*role)));
+            let fill = color.unwrap_or(c.role(*role));
+            p.shadow_under_opaque(r.x, r.y, r.w, r.h, *radius, sh.spread, sh.strength, fill.a == 255);
+            p.rect(r.x, r.y, r.w, r.h, *radius, fill);
             if *border {
                 p.outline(r.x, r.y, r.w, r.h, *radius, 1.5, alpha(c.outline, 0.8));
             }
@@ -489,8 +490,9 @@ fn tile(
     if s.focused {
         p.focus_ring(r.x, r.y, r.w, r.h, radius, s.pop);
     }
-    p.shadow(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7);
-    p.rect(r.x, r.y, r.w, r.h, radius, if s.hovered || s.focused { c.surface_variant } else { c.surface });
+    let fill = if s.hovered || s.focused { c.surface_variant } else { c.surface };
+    p.shadow_under_opaque(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7, fill.a == 255);
+    p.rect(r.x, r.y, r.w, r.h, radius, fill);
     let art_h = super::tile_art_height(&p.theme, r.h, subtitle.is_some());
     if let Some(tex) = cover {
         p.texture(tex, r.x, r.y, r.w, art_h, disabled(p, rgb(0xffffff), s));
@@ -544,9 +546,8 @@ fn tab(p: &mut Painter, r: Rect, label: &str, on: f32, s: &States) {
     p.text_center(&l, r.cx(), r.cy(), st.size, st.weight, disabled(p, col, s));
 }
 
-fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+fn key_colors(p: &Painter, face: &KeyFace, accent: bool, active: bool, s: &States) -> (Color, Color) {
     let c = p.colors();
-    let radius = p.theme.shape.medium - 2.0;
     let bg = if s.focused {
         p.focus_color()
     } else if accent {
@@ -565,8 +566,19 @@ fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: 
     } else {
         c.on_surface
     };
+    (bg, fg)
+}
+
+pub(crate) fn key_bg(p: &Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    let c = p.colors();
+    let radius = p.theme.shape.medium - 2.0;
+    let (bg, _) = key_colors(p, face, accent, active, s);
     p.rect(r.x, r.y, r.w, r.h, radius, bg);
     state_layer(p, r, radius, c.on_surface, s);
+}
+
+pub(crate) fn key_face(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    let (bg, fg) = key_colors(p, face, accent, active, s);
     match face {
         KeyFace::Text(t) => {
             let size = if t.chars().count() == 1 { 28.0 } else { 22.0 };
@@ -575,6 +587,11 @@ fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: 
         }
         KeyFace::Icon(i) => i.draw(p, r.cx(), r.cy(), 28.0, fg, bg),
     }
+}
+
+fn key(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
+    key_bg(p, r, face, accent, active, s);
+    key_face(p, r, face, accent, active, s);
 }
 
 fn status_bar(p: &mut Painter, r: Rect, status: &Status) {
