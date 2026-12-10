@@ -115,12 +115,29 @@ fn shape_atlas_pixels() -> Vec<Color> {
     pixels
 }
 
+/// CPU-side procedural shape atlas pixels, safe to compute on a worker thread
+/// before `InitWindow()` and hand to [`Painter::with_shape_atlas`].
+pub struct PreparedShapeAtlas {
+    pixels: Vec<Color>,
+}
+
+/// Computes the 128×128 procedural shape atlas pixels on the CPU (zero GL calls).
+pub fn prepare_shape_atlas_cpu() -> PreparedShapeAtlas {
+    PreparedShapeAtlas { pixels: shape_atlas_pixels() }
+}
+
 impl ShapeAtlas {
     fn new() -> Self {
         if !unsafe { ffi::IsWindowReady() } {
             return Self { tex: ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 } };
         }
-        let mut pixels = shape_atlas_pixels();
+        Self::from_pixels(shape_atlas_pixels())
+    }
+
+    fn from_pixels(mut pixels: Vec<Color>) -> Self {
+        if !unsafe { ffi::IsWindowReady() } {
+            return Self { tex: ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 } };
+        }
         let image = ffi::Image {
             data: pixels.as_mut_ptr().cast(),
             width: ATLAS_SIZE as i32,
@@ -182,8 +199,131 @@ impl ShapeAtlas {
 
 impl Drop for ShapeAtlas {
     fn drop(&mut self) {
-        if self.tex.id != 0 {
+        if self.tex.id != 0 && unsafe { ffi::IsWindowReady() } {
             unsafe { ffi::UnloadTexture(self.tex) };
+        }
+    }
+}
+
+/// Optional GPU fragment shader adding a premultiplied diagonal specular foil
+/// sheen strictly inside a turned card's opaque silhouette (never illuminating
+/// transparent padding or soft drop shadows).
+struct FoilShader {
+    shader: ffi::Shader,
+    params_loc: i32,
+}
+
+impl FoilShader {
+    fn load() -> Self {
+        let empty = Self { shader: ffi::Shader { id: 0, locs: std::ptr::null_mut() }, params_loc: -1 };
+        if !unsafe { ffi::IsWindowReady() } {
+            return empty;
+        }
+        let ver = unsafe { ffi::rlGetVersion() };
+        let fs: &'static std::ffi::CStr = if ver == ffi::rlGlVersion::RL_OPENGL_33 as i32 {
+            c"#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 foilParams;
+void main() {
+    vec4 texel = texture(texture0, fragTexCoord);
+    vec4 base = texel * colDiffuse * fragColor;
+    float diag = fragTexCoord.x * 0.78 + (1.0 - fragTexCoord.y) * 0.34;
+    float d = abs(diag - foilParams.x);
+    float sheen = smoothstep(foilParams.w, 0.0, d);
+    float core = smoothstep(foilParams.w * 0.38, 0.0, d);
+    float mask = smoothstep(0.55, 0.96, texel.a);
+    float boost = (sheen * 0.55 + core * 0.45) * foilParams.y * mask;
+    vec3 lit = min(base.rgb + vec3(boost * base.a), vec3(base.a));
+    finalColor = vec4(lit, base.a);
+}
+"
+        } else if ver == ffi::rlGlVersion::RL_OPENGL_ES_30 as i32 {
+            c"#version 300 es
+precision mediump float;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 foilParams;
+void main() {
+    vec4 texel = texture(texture0, fragTexCoord);
+    vec4 base = texel * colDiffuse * fragColor;
+    float diag = fragTexCoord.x * 0.78 + (1.0 - fragTexCoord.y) * 0.34;
+    float d = abs(diag - foilParams.x);
+    float sheen = smoothstep(foilParams.w, 0.0, d);
+    float core = smoothstep(foilParams.w * 0.38, 0.0, d);
+    float mask = smoothstep(0.55, 0.96, texel.a);
+    float boost = (sheen * 0.55 + core * 0.45) * foilParams.y * mask;
+    vec3 lit = min(base.rgb + vec3(boost * base.a), vec3(base.a));
+    finalColor = vec4(lit, base.a);
+}
+"
+        } else if ver == ffi::rlGlVersion::RL_OPENGL_ES_20 as i32 {
+            c"#version 100
+precision mediump float;
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 foilParams;
+void main() {
+    vec4 texel = texture2D(texture0, fragTexCoord);
+    vec4 base = texel * colDiffuse * fragColor;
+    float diag = fragTexCoord.x * 0.78 + (1.0 - fragTexCoord.y) * 0.34;
+    float d = abs(diag - foilParams.x);
+    float sheen = smoothstep(foilParams.w, 0.0, d);
+    float core = smoothstep(foilParams.w * 0.38, 0.0, d);
+    float mask = smoothstep(0.55, 0.96, texel.a);
+    float boost = (sheen * 0.55 + core * 0.45) * foilParams.y * mask;
+    vec3 lit = min(base.rgb + vec3(boost * base.a), vec3(base.a));
+    gl_FragColor = vec4(lit, base.a);
+}
+"
+        } else if ver == ffi::rlGlVersion::RL_OPENGL_21 as i32 {
+            c"#version 120
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 foilParams;
+void main() {
+    vec4 texel = texture2D(texture0, fragTexCoord);
+    vec4 base = texel * colDiffuse * fragColor;
+    float diag = fragTexCoord.x * 0.78 + (1.0 - fragTexCoord.y) * 0.34;
+    float d = abs(diag - foilParams.x);
+    float sheen = smoothstep(foilParams.w, 0.0, d);
+    float core = smoothstep(foilParams.w * 0.38, 0.0, d);
+    float mask = smoothstep(0.55, 0.96, texel.a);
+    float boost = (sheen * 0.55 + core * 0.45) * foilParams.y * mask;
+    vec3 lit = min(base.rgb + vec3(boost * base.a), vec3(base.a));
+    gl_FragColor = vec4(lit, base.a);
+}
+"
+        } else {
+            return empty;
+        };
+        let shader = unsafe { ffi::LoadShaderFromMemory(std::ptr::null(), fs.as_ptr()) };
+        if shader.id == 0 {
+            return empty;
+        }
+        let params_loc = unsafe { ffi::GetShaderLocation(shader, c"foilParams".as_ptr()) };
+        if params_loc < 0 {
+            unsafe { ffi::UnloadShader(shader) };
+            return empty;
+        }
+        Self { shader, params_loc }
+    }
+}
+
+impl Drop for FoilShader {
+    fn drop(&mut self) {
+        if self.shader.id != 0 && unsafe { ffi::IsWindowReady() } {
+            unsafe { ffi::UnloadShader(self.shader) };
         }
     }
 }
@@ -218,71 +358,114 @@ pub fn fit(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weigh
     if m.text_width(text, size, weight) <= max_w {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0usize, chars.len());
+    let mut ends: Vec<usize> = Vec::new();
+    for (idx, c) in text.char_indices() {
+        ends.push(idx + c.len_utf8());
+    }
+    let (mut lo, mut hi) = (0usize, ends.len());
+    let mut scratch = String::with_capacity(text.len() + 3);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-        if m.text_width(&candidate, size, weight) <= max_w {
+        scratch.clear();
+        if mid > 0 {
+            scratch.push_str(&text[..ends[mid - 1]]);
+        }
+        scratch.push('…');
+        if m.text_width(&scratch, size, weight) <= max_w {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+    let prefix = if lo > 0 { text[..ends[lo - 1]].trim_end() } else { "" };
+    let mut out = String::with_capacity(prefix.len() + 3);
+    out.push_str(prefix);
+    out.push('…');
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '\'' | '-' | '.' | '/' | '<' | '>' | '_' | '@' | ':' | ',' | ';' | '!' | '?' | ')' | ']' | '}' | '"'
+        )
 }
 
 /// Splits `text` into lines no wider than `max_w`, between words or CJK characters.
 pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weight) -> Vec<String> {
     let mut lines = Vec::new();
+    let mut raw_tokens: Vec<(usize, usize)> = Vec::new();
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
     for para in text.split('\n') {
-        let mut tokens: Vec<String> = Vec::new();
-        let mut word = String::new();
-        for c in para.chars() {
-            if c.is_ascii_alphanumeric() || "'-./<>_@:,;!?)]}\"".contains(c) {
-                word.push(c);
-            } else {
-                if !word.is_empty() {
-                    tokens.push(std::mem::take(&mut word));
+        raw_tokens.clear();
+        let mut word_start: Option<usize> = None;
+        for (idx, c) in para.char_indices() {
+            if is_word_char(c) {
+                if word_start.is_none() {
+                    word_start = Some(idx);
                 }
-                tokens.push(c.to_string());
+            } else {
+                if let Some(ws) = word_start.take() {
+                    raw_tokens.push((ws, idx));
+                }
+                raw_tokens.push((idx, idx + c.len_utf8()));
             }
         }
-        if !word.is_empty() {
-            tokens.push(word);
+        if let Some(ws) = word_start {
+            raw_tokens.push((ws, para.len()));
         }
+
         // A word wider than the line (a URL, a file name) breaks between characters.
-        let tokens: Vec<String> = tokens
-            .into_iter()
-            .flat_map(|tok| {
-                if m.text_width(&tok, size, weight) <= max_w {
-                    return vec![tok];
+        pieces.clear();
+        for &(ts, te) in &raw_tokens {
+            let tok = &para[ts..te];
+            if m.text_width(tok, size, weight) <= max_w {
+                pieces.push((ts, te));
+                continue;
+            }
+            let mut sub_start = ts;
+            let mut sub_end = ts;
+            for (rel, c) in tok.char_indices() {
+                let abs_start = ts + rel;
+                let abs_end = abs_start + c.len_utf8();
+                if sub_end > sub_start && m.text_width(&para[sub_start..abs_end], size, weight) > max_w {
+                    pieces.push((sub_start, sub_end));
+                    sub_start = abs_start;
                 }
-                let mut parts = vec![String::new()];
-                for c in tok.chars() {
-                    let last = parts.last_mut().unwrap();
-                    let mut next = last.clone();
-                    next.push(c);
-                    if !last.is_empty() && m.text_width(&next, size, weight) > max_w {
-                        parts.push(c.to_string());
+                sub_end = abs_end;
+            }
+            if sub_end > sub_start {
+                pieces.push((sub_start, sub_end));
+            }
+        }
+
+        let mut line: Option<(usize, usize)> = None;
+        for &(ts, te) in &pieces {
+            match line {
+                None => line = Some((ts, te)),
+                Some((ls, le)) => {
+                    if m.text_width(para[ls..te].trim_end(), size, weight) > max_w {
+                        lines.push(para[ls..le].trim_end().to_string());
+                        let tok = &para[ts..te];
+                        let trimmed = tok.trim_start();
+                        if trimmed.is_empty() {
+                            line = None;
+                        } else {
+                            let skip = tok.len() - trimmed.len();
+                            line = Some((ts + skip, te));
+                        }
                     } else {
-                        *last = next;
+                        line = Some((ls, te));
                     }
                 }
-                parts
-            })
-            .collect();
-        let mut line = String::new();
-        for tok in tokens {
-            let candidate = format!("{line}{tok}");
-            if !line.is_empty() && m.text_width(candidate.trim_end(), size, weight) > max_w {
-                lines.push(line.trim_end().to_string());
-                line = tok.trim_start().to_string();
-            } else {
-                line = candidate;
             }
         }
-        lines.push(line.trim_end().to_string());
+        if let Some((ls, le)) = line {
+            lines.push(para[ls..le].trim_end().to_string());
+        } else {
+            lines.push(String::new());
+        }
     }
     lines
 }
@@ -316,10 +499,11 @@ pub struct Painter {
     targets_used: HashSet<(u64, u64)>,
     targets_prepared: HashSet<(u64, u64)>,
     targets_owners: HashSet<u64>,
+    frame_seq: u64,
     widths: HashMap<(u32, Weight, u32), HashMap<String, f32>>,
     widths_count: usize,
-    cstr: Vec<u8>,
     shapes: std::cell::RefCell<Option<ShapeAtlas>>,
+    foil: std::cell::RefCell<Option<FoilShader>>,
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
@@ -340,6 +524,19 @@ impl Measure for Painter {
 
 impl Painter {
     pub fn new(fonts: Fonts, theme: Theme) -> Painter {
+        let initial_shapes = if unsafe { ffi::IsWindowReady() } { Some(ShapeAtlas::new()) } else { None };
+        Self::init(fonts, theme, initial_shapes)
+    }
+
+    /// Creates a [`Painter`] using a [`PreparedShapeAtlas`] precomputed off the
+    /// main thread before `InitWindow()`.
+    pub fn with_shape_atlas(fonts: Fonts, theme: Theme, prepared: PreparedShapeAtlas) -> Painter {
+        let initial_shapes =
+            if unsafe { ffi::IsWindowReady() } { Some(ShapeAtlas::from_pixels(prepared.pixels)) } else { None };
+        Self::init(fonts, theme, initial_shapes)
+    }
+
+    fn init(fonts: Fonts, theme: Theme, shapes: Option<ShapeAtlas>) -> Painter {
         let mut p = Painter {
             scale: 1.0,
             dpi: 1.0,
@@ -358,10 +555,11 @@ impl Painter {
             targets_used: HashSet::new(),
             targets_prepared: HashSet::new(),
             targets_owners: HashSet::new(),
+            frame_seq: 0,
             widths: HashMap::new(),
             widths_count: 0,
-            cstr: Vec::with_capacity(128),
-            shapes: std::cell::RefCell::new(None),
+            shapes: std::cell::RefCell::new(shapes),
+            foil: std::cell::RefCell::new(None),
         };
         p.resize();
         p
@@ -371,6 +569,12 @@ impl Painter {
         let mut slot = self.shapes.borrow_mut();
         let atlas = slot.get_or_insert_with(ShapeAtlas::new);
         (atlas.tex.id != 0).then(|| f(atlas))
+    }
+
+    fn with_foil<R>(&self, f: impl FnOnce(&FoilShader) -> R) -> Option<R> {
+        let mut slot = self.foil.borrow_mut();
+        let foil = slot.get_or_insert_with(FoilShader::load);
+        (foil.shader.id != 0 && foil.params_loc >= 0).then(|| f(foil))
     }
 
     fn clear_widths(&mut self) {
@@ -400,12 +604,14 @@ impl Painter {
         self.dpi = dpi;
         self.w = w;
         self.h = h;
+        self.fonts.sync_body_bucket_for_scale(scale, dpi);
         changed
     }
 
     /// Call before each frame: incrementally uploads newly seen glyphs into
     /// their pixel buckets and resets per-frame prepared off-screen target state.
     pub fn begin_frame(&mut self) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         self.targets_prepared.clear();
         self.fonts.rebuild_if_needed();
     }
@@ -653,7 +859,7 @@ impl Painter {
     /// Like [`Painter::shadow`], omitting the center quad when `opaque_cover`
     /// guarantees an opaque fill will immediately cover the interior.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn shadow_under_opaque(
+    pub fn shadow_under_opaque(
         &self,
         x: f32,
         y: f32,
@@ -1027,22 +1233,6 @@ impl Painter {
         }
     }
 
-    fn face(&mut self, size: f32, weight: Weight) -> ffi::Font {
-        let px = (size * self.scale * self.dpi).round().max(1.0) as u32;
-        self.fonts.face(weight, px)
-    }
-
-    fn fill_cstr(&mut self, text: &str) -> *const std::ffi::c_char {
-        self.cstr.clear();
-        if text.as_bytes().contains(&0) {
-            self.cstr.extend(text.bytes().filter(|&b| b != 0));
-        } else {
-            self.cstr.extend_from_slice(text.as_bytes());
-        }
-        self.cstr.push(0);
-        self.cstr.as_ptr().cast()
-    }
-
     pub fn measure(&mut self, text: &str, size: f32, weight: Weight) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -1053,10 +1243,8 @@ impl Painter {
             return *w;
         }
         self.fonts.ensure_for(weight, px, text);
-        let font = self.face(size, weight);
         let still_pending = self.fonts.has_pending_for(weight, px, text);
-        let ptr = self.fill_cstr(text);
-        let w = unsafe { ffi::MeasureTextEx(font, ptr, size * self.scale, 0.0).x / self.scale };
+        let w = self.fonts.measure_text(weight, px, text, size * self.scale) / self.scale;
         if !still_pending {
             if self.widths_count > 8192 {
                 self.clear_widths();
@@ -1076,16 +1264,11 @@ impl Painter {
         let (x, y) = (x + self.origin.0, y + self.origin.1);
         let px = (size * self.scale * self.dpi).round().max(1.0) as u32;
         self.fonts.ensure_for(weight, px, text);
-        let font = self.face(size, weight);
-        let ptr = self.fill_cstr(text);
         let s = self.scale;
-        unsafe {
-            // Whole physical pixels keep glyphs sharp.
-            let px = (x * s * self.dpi).round() / self.dpi;
-            let py = (y * s * self.dpi).round() / self.dpi;
-            ffi::DrawTextEx(font, ptr, v2(px, py), size * s, 0.0, c);
-        }
-        self.measure(text, size, weight)
+        // Whole physical pixels keep glyphs sharp.
+        let px_x = (x * s * self.dpi).round() / self.dpi;
+        let px_y = (y * s * self.dpi).round() / self.dpi;
+        self.fonts.draw_text_quads(weight, px, text, px_x, px_y, size * s, c) / s
     }
 
     /// Left-aligned text centered vertically on `cy`.
@@ -1147,6 +1330,25 @@ impl Painter {
         self.paint_target_cached((key.0, key.1 as u64), w, h, None, origin, px, draw)
     }
 
+    /// Returns true if an off-screen picture for `key` is already cached with
+    /// matching `(w, h)` and signature `sig`.
+    pub fn has_cached_target(&self, key: (u64, u64), w: u32, h: u32, sig: u64) -> bool {
+        let (w, h) = (w.max(1) as i32, h.max(1) as i32);
+        self.targets
+            .get(&key)
+            .is_some_and(|t| (t.rt.texture.width, t.rt.texture.height) == (w, h) && t.sig == Some(sig))
+    }
+
+    /// Returns any existing cached picture for `key` (marking it used this frame),
+    /// useful when deferring an off-screen re-bake under a per-frame bake budget.
+    pub fn cached_target(&mut self, key: (u64, u64)) -> Option<ffi::Texture2D> {
+        let seq = self.frame_seq;
+        let t = self.targets.get_mut(&key)?;
+        t.last_used_frame = seq;
+        self.targets_used.insert(key);
+        Some(t.rt.texture)
+    }
+
     /// Like [`Painter::paint_target`], but skips repainting when an existing
     /// picture for `key` already matches `(w, h)` and content signature `sig`.
     /// Call before `BeginDrawing()` on tile-based GPUs to avoid mid-frame FBO splits.
@@ -1163,9 +1365,11 @@ impl Painter {
     ) -> ffi::Texture2D {
         let (w, h) = (w.max(1), h.max(1));
         self.targets_used.insert(key);
+        let seq = self.frame_seq;
         if let Some(s) = sig {
-            if let Some(t) = self.targets.get(&key) {
+            if let Some(t) = self.targets.get_mut(&key) {
                 if (t.rt.texture.width, t.rt.texture.height) == (w as i32, h as i32) && t.sig == Some(s) {
+                    t.last_used_frame = seq;
                     return t.rt.texture;
                 }
             }
@@ -1198,6 +1402,7 @@ impl Painter {
         (self.scale, self.dpi, self.origin, self.clips, self.opacity) = saved;
         self.apply_clip();
         target.sig = sig;
+        target.last_used_frame = seq;
         let tex = target.rt.texture;
         self.targets.insert(key, target);
         tex
@@ -1214,42 +1419,41 @@ impl Painter {
     /// callers lazily paint on demand.
     pub fn take_prepared_target(&mut self, key: (u64, u64)) -> Option<ffi::Texture2D> {
         if self.targets_prepared.remove(&key) {
-            self.targets.get(&key).map(|t| t.rt.texture)
+            let seq = self.frame_seq;
+            self.targets_used.insert(key);
+            self.targets.get_mut(&key).map(|t| {
+                t.last_used_frame = seq;
+                t.rt.texture
+            })
         } else {
             None
         }
     }
 
-    /// Marks `owner` as active this frame so its cached off-screen pictures
-    /// survive turns across [`Painter::end_targets`] (up to 16 per owner).
+    /// Marks `owner` as active this frame so its off-screen pictures survive
+    /// turns across [`Painter::end_targets`].
     pub fn keep_target_owner(&mut self, owner: u64) {
         self.targets_owners.insert(owner);
     }
 
-    /// Lets go of off-screen pictures not painted since the last call (keeping
-    /// up to 16 cached pictures per active owner that opted into retention).
+    /// Lets go of unused uncached off-screen pictures and enforces a global
+    /// 20-slot cross-page LRU cap on retained cached pictures.
     pub fn end_targets(&mut self) {
+        const MAX_CACHED_TARGETS: usize = 20;
         let used = std::mem::take(&mut self.targets_used);
         self.targets_prepared.clear();
         let owners = std::mem::take(&mut self.targets_owners);
-        self.targets.retain(|k, _| used.contains(k) || owners.contains(&k.0));
-        // Cap retained off-screen targets per owner so huge carousels stay bounded.
-        let mut counts: HashMap<u64, usize> = HashMap::new();
-        for &(owner, _) in self.targets.keys() {
-            *counts.entry(owner).or_default() += 1;
+        self.targets.retain(|k, t| used.contains(k) || t.sig.is_some() || owners.contains(&k.0));
+        while self.targets.len() > MAX_CACHED_TARGETS {
+            let victim = self
+                .targets
+                .iter()
+                .filter(|(k, _)| !used.contains(*k))
+                .min_by_key(|(_, t)| t.last_used_frame)
+                .map(|(k, _)| *k);
+            let Some(k) = victim else { break };
+            self.targets.remove(&k);
         }
-        self.targets.retain(|k, _| {
-            if used.contains(k) {
-                return true;
-            }
-            if let Some(n) = counts.get_mut(&k.0) {
-                if *n > 16 {
-                    *n -= 1;
-                    return false;
-                }
-            }
-            true
-        });
     }
 
     /// A premultiplied picture from [`Painter::paint_target`], `w`×`h`
@@ -1329,6 +1533,114 @@ impl Painter {
         }
     }
 
+    /// Like [`Painter::turned_quads`], applying a diagonal specular foil sheen
+    /// (`sweep` in roughly `-0.3..1.4`, `foil_strength` in `0.0..0.4`) strictly
+    /// inside the card's opaque silhouette. Falls back to [`Painter::turned_quads`]
+    /// when `foil_strength <= 0.001` or the GPU has no programmable shader support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turned_quads_foil(
+        &self,
+        tex: ffi::Texture2D,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        degrees: f32,
+        opacity: f32,
+        distance: f32,
+        sweep: f32,
+        foil_strength: f32,
+    ) {
+        if foil_strength <= 0.001 {
+            self.turned_quads(tex, cx, cy, w, h, degrees, opacity, distance);
+            return;
+        }
+        let params: [f32; 4] = [sweep, foil_strength.clamp(0.0, 0.6), 0.0, 0.24];
+        let drew = self
+            .with_foil(|foil| unsafe {
+                ffi::BeginShaderMode(foil.shader);
+                ffi::SetShaderValue(
+                    foil.shader,
+                    foil.params_loc,
+                    params.as_ptr().cast(),
+                    ffi::ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                );
+                self.turned_quads(tex, cx, cy, w, h, degrees, opacity, distance);
+                ffi::EndShaderMode();
+            })
+            .is_some();
+        if !drew {
+            self.turned_quads(tex, cx, cy, w, h, degrees, opacity, distance);
+        }
+    }
+
+    /// Emits a vertically mirrored stage-floor reflection directly beneath a
+    /// turned premultiplied card, fading per-vertex from `top_alpha` to `0.0`.
+    /// Call inside [`Painter::turned_batch`]. `pad_frac` is the fraction of `h`
+    /// occupied by bottom FBO shadow padding (`CARD_PAD / total_h`), `height_frac`
+    /// is how much of the card height to mirror (e.g. `0.26`), and `gap` is the
+    /// logical offset below the card's bottom edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turned_reflection(
+        &self,
+        tex: ffi::Texture2D,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        degrees: f32,
+        top_alpha: f32,
+        height_frac: f32,
+        pad_frac: f32,
+        gap: f32,
+        distance: f32,
+    ) {
+        let a = (top_alpha * self.opacity).clamp(0.0, 1.0);
+        if a <= 0.002 || w <= 0.0 || h <= 0.0 || height_frac <= 0.0 || tex.id == 0 {
+            return;
+        }
+        let (cx, cy) = (cx + self.origin.0, cy + self.origin.1);
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let strips = if degrees.abs() < 0.05 { 1 } else { 8 };
+        let pad = pad_frac.clamp(0.0, 0.45);
+        let v_start = pad;
+        let v_end = (pad + height_frac).min(1.0);
+        let edge_factor = 1.0 - 2.0 * pad;
+        let corner = |u: f32| {
+            let x = (u - 0.5) * w;
+            let k = distance / (distance + x * sin).max(1e-3);
+            let half_h = h * 0.5 * k;
+            let y_top = cy + half_h * edge_factor + gap * k;
+            let y_bot = y_top + h * height_frac * k;
+            (cx + x * cos * k, y_top, y_bot)
+        };
+        let t = (a * 255.0).round() as u8;
+        let s = self.scale;
+        unsafe {
+            ffi::rlCheckRenderBatchLimit(4 * strips);
+            ffi::rlSetTexture(tex.id);
+            ffi::rlBegin(ffi::RL_QUADS as i32);
+            for i in 0..strips {
+                let (u0, u1) = (i as f32 / strips as f32, (i + 1) as f32 / strips as f32);
+                let (x0, yt0, yb0) = corner(u0);
+                let (x1, yt1, yb1) = corner(u1);
+                ffi::rlColor4ub(t, t, t, t);
+                ffi::rlTexCoord2f(u0, v_start);
+                ffi::rlVertex2f(x0 * s, yt0 * s);
+                ffi::rlColor4ub(0, 0, 0, 0);
+                ffi::rlTexCoord2f(u0, v_end);
+                ffi::rlVertex2f(x0 * s, yb0 * s);
+                ffi::rlTexCoord2f(u1, v_end);
+                ffi::rlVertex2f(x1 * s, yb1 * s);
+                ffi::rlColor4ub(t, t, t, t);
+                ffi::rlTexCoord2f(u1, v_start);
+                ffi::rlVertex2f(x1 * s, yt1 * s);
+            }
+            ffi::rlEnd();
+            ffi::rlSetTexture(0);
+        }
+    }
+
     /// The focus color: the primary color, pulsing toward its bright end while the user acts.
     pub fn focus_color(&self) -> Color {
         let c = self.theme.colors;
@@ -1348,23 +1660,70 @@ impl Painter {
     }
 }
 
-/// An off-screen picture, let go with its owner.
+/// A depth-less Color-only off-screen picture, let go via cross-page LRU.
 pub(crate) struct Target {
     rt: ffi::RenderTexture2D,
     sig: Option<u64>,
+    last_used_frame: u64,
 }
 
 impl Target {
     fn new(w: u32, h: u32) -> Target {
-        let rt = unsafe { ffi::LoadRenderTexture(w.max(1) as i32, h.max(1) as i32) };
+        let (wi, hi) = (w.max(1) as i32, h.max(1) as i32);
+        let rt = Self::new_color_only(wi, hi);
         unsafe { ffi::SetTextureFilter(rt.texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32) };
-        Target { rt, sig: None }
+        Target { rt, sig: None, last_used_frame: 0 }
+    }
+
+    fn new_color_only(w: i32, h: i32) -> ffi::RenderTexture2D {
+        unsafe {
+            let id = ffi::rlLoadFramebuffer();
+            if id > 0 {
+                ffi::rlEnableFramebuffer(id);
+                let tex_id = ffi::rlLoadTexture(
+                    std::ptr::null(),
+                    w,
+                    h,
+                    ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+                    1,
+                );
+                if tex_id > 0 {
+                    ffi::rlFramebufferAttach(
+                        id,
+                        tex_id,
+                        ffi::rlFramebufferAttachType::RL_ATTACHMENT_COLOR_CHANNEL0 as i32,
+                        ffi::rlFramebufferAttachTextureType::RL_ATTACHMENT_TEXTURE2D as i32,
+                        0,
+                    );
+                    if ffi::rlFramebufferComplete(id) {
+                        ffi::rlDisableFramebuffer();
+                        return ffi::RenderTexture2D {
+                            id,
+                            texture: ffi::Texture2D {
+                                id: tex_id,
+                                width: w,
+                                height: h,
+                                mipmaps: 1,
+                                format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+                            },
+                            depth: ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 },
+                        };
+                    }
+                    ffi::rlUnloadTexture(tex_id);
+                }
+                ffi::rlDisableFramebuffer();
+                ffi::rlUnloadFramebuffer(id);
+            }
+            ffi::LoadRenderTexture(w, h)
+        }
     }
 }
 
 impl Drop for Target {
     fn drop(&mut self) {
-        unsafe { ffi::UnloadRenderTexture(self.rt) };
+        if self.rt.id != 0 && unsafe { ffi::IsWindowReady() } {
+            unsafe { ffi::UnloadRenderTexture(self.rt) };
+        }
     }
 }
 

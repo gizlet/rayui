@@ -295,6 +295,7 @@ struct Runner<A: App> {
     last: f64,
     drawn_at: Option<f64>,
     active_at: f64,
+    last_moving: bool,
     text_mode: bool,
     quit: bool,
     #[cfg(not(target_os = "emscripten"))]
@@ -303,6 +304,7 @@ struct Runner<A: App> {
 
 /// Opens the window and runs `app` until it quits or the window closes.
 pub fn run<A: App>(app: A) {
+    crate::platform::status::prewarm_battery();
     let opts = Options::from_env();
     let (w, h) = if KMS { (0, 0) } else { opts.size };
     let mut flags = F::FLAG_VSYNC_HINT as u32;
@@ -334,6 +336,11 @@ pub fn run<A: App>(app: A) {
         if !ffi::IsWindowReady() {
             eprintln!("rayui: the display could not be opened");
             std::process::exit(1);
+        }
+        if KMS {
+            // Keep DISPLAY/DRM/EGL init logs above, then silence per-glyph FONT
+            // and per-texture INFO/WARNING UART chatter during runtime.
+            ffi::SetTraceLogLevel(ffi::TraceLogLevel::LOG_ERROR as i32);
         }
         ffi::SetExitKey(0);
         if !cfg!(target_os = "emscripten") {
@@ -377,6 +384,7 @@ pub fn run<A: App>(app: A) {
         last: now,
         drawn_at: None,
         active_at: now,
+        last_moving: true,
         text_mode: false,
         quit: false,
         #[cfg(not(target_os = "emscripten"))]
@@ -445,19 +453,53 @@ impl<A: App> Runner<A> {
                 None => {}
             }
         }
-        if now - self.status_at >= STATUS_EVERY {
+        let status_changed = if now - self.status_at >= STATUS_EVERY {
             self.status_at = now;
             let status = Status::read(self.controls.gamepads().len());
             if status != self.status {
                 self.status = status;
                 self.drawn_at = None;
+                true
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
         #[cfg(not(target_os = "emscripten"))]
         let t_ctrl = unsafe { ffi::GetTime() };
         let mut cx = Cx { now, strings: self.strings, quit: false, sounds: Vec::new() };
         let ticked = self.app.tick(&mut cx);
         let pictures = self.painter.images.poll(now);
+        self.player.tick(now);
+        if cx.quit {
+            self.quit = true;
+        }
+        let script_running = self.script.as_ref().is_some_and(Script::running);
+        let pre_busy = !input.is_empty()
+            || had_pending_fonts
+            || ticked
+            || self.last_moving
+            || themed
+            || resized
+            || pictures
+            || status_changed
+            || shot.is_some()
+            || self.drawn_at.is_none();
+        if pre_busy || script_running {
+            self.active_at = now;
+        }
+        let quiet = (now - self.active_at - PULSE_FOR) as f32;
+        self.painter.pulse = 1.0 - (quiet / PULSE_FADE).clamp(0.0, 1.0);
+        let stale = self.drawn_at.is_none_or(|at| now - at >= STILL_REDRAW);
+        if !pre_busy && self.painter.pulse == 0.0 && !stale {
+            if !cx.sounds.is_empty() && self.app.sounds() {
+                for sfx in cx.sounds.drain(..) {
+                    self.player.play(sfx, 0.6, now);
+                }
+            }
+            return false;
+        }
 
         let screen = Rect::new(0.0, 0.0, self.painter.w, self.painter.h);
         set_viewport(screen.w, screen.h);
@@ -501,6 +543,7 @@ impl<A: App> Runner<A> {
         };
         self.rt.validate_focus(&l, now);
         let moving = self.rt.step(&l, &theme, now, dt);
+        self.last_moving = moving;
         self.text_mode = self.rt.text_mode(&l);
 
         let sounds = self.app.sounds();
@@ -509,27 +552,16 @@ impl<A: App> Runner<A> {
                 self.player.play(sfx, 0.6, now);
             }
         }
-        self.player.tick(now);
         if cx.quit {
             self.quit = true;
         }
 
-        let busy = !input.is_empty()
-            || changed
-            || had_pending_fonts
-            || fonts_updated
-            || ticked
-            || moving
-            || themed
-            || resized
-            || pictures
-            || shot.is_some();
-        if busy || self.script.as_ref().is_some_and(Script::running) {
+        let busy = pre_busy || changed || fonts_updated || moving;
+        if busy || script_running {
             self.active_at = now;
         }
         let quiet = (now - self.active_at - PULSE_FOR) as f32;
         self.painter.pulse = 1.0 - (quiet / PULSE_FADE).clamp(0.0, 1.0);
-        let stale = self.drawn_at.is_none_or(|at| now - at >= STILL_REDRAW);
         if !busy && self.painter.pulse == 0.0 && !stale {
             return false;
         }

@@ -84,10 +84,16 @@ fn read_battery_sysfs() -> Option<Battery> {
     None
 }
 
+/// Spawns the background battery reader early (no-op off Linux) so the first
+/// PMIC sysfs read overlaps with window initialization instead of blocking
+/// Frame 0.
+pub fn prewarm_battery() {
+    #[cfg(target_os = "linux")]
+    let _ = battery();
+}
+
 /// Polls `/sys/class/power_supply` on a background thread so PMIC I2C reads
-/// (~30–40 ms on RK3326 handhelds) never stall the render loop. Pre-reads once
-/// on initialization so the status bar shows the battery on the first frame
-/// instead of triggering a delayed font-atlas rebuild five seconds in.
+/// (~30–40 ms on RK3326 handhelds) never stall the render loop or Frame 0.
 #[cfg(target_os = "linux")]
 fn battery() -> Option<Battery> {
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -98,11 +104,10 @@ fn battery() -> Option<Battery> {
         Some(b) => 1 | ((b.charging as u16) << 1) | ((b.percent.min(100) as u16) << 2),
     };
     let slot = *CACHE.get_or_init(|| {
-        let initial = encode(read_battery_sysfs());
-        let cell: &'static AtomicU16 = Box::leak(Box::new(AtomicU16::new(initial)));
+        let cell: &'static AtomicU16 = Box::leak(Box::new(AtomicU16::new(0)));
         let _ = std::thread::Builder::new().name("rayui-battery".into()).spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
             cell.store(encode(read_battery_sysfs()), Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_secs(5));
         });
         cell
     });

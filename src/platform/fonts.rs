@@ -1,42 +1,60 @@
 //! Font atlases holding only the characters each size bucket has used.
 //!
 //! Gizlet Sans supplies Latin and CJK glyphs in one face per weight. With no
-//! Runtime fonts, each atlas combines Inter or Space Grotesk for Latin with
-//! Droid Sans Fallback for CJK, shifted onto the Latin face's baseline.
+//! Runtime fonts (desktop/web), each atlas combines Inter or Space Grotesk for
+//! Latin with Droid Sans Fallback for CJK, shifted onto the Latin face's
+//! baseline. On Gizlet OS (`feature = "gizlet-os"`), the bundled fallback faces
+//! are omitted from the binary and Runtime fonts are memory-mapped read-only.
 //! Gizlet Sans also carries Phosphor's icons at the codepoints listed in the
 //! Runtime's `phosphor-icons.json`; see [`Fonts::has_phosphor`].
 //!
 //! Requested physical pixel sizes snap upward to fixed buckets
 //! ([`FONT_BUCKETS`]) and draw with bilinear filtering. Each `(Weight, bucket)`
-//! owns a shelf-packed RGBA8 texture updated incrementally via
-//! `UpdateTextureRec`, so unseen characters rasterize only the missing
-//! codepoints without clearing or rebuilding other buckets.
+//! owns a shelf-packed single-alpha texture (`GRAY_ALPHA` on GPU = 2 bytes/px,
+//! 1-byte `.r8` CPU shadow & disk cache) updated in dirty-row batches via
+//! `UpdateTextureRec`, with O(1) codepoint lookup and per-bucket generations.
 
 use raylib_sys::{self as ffi, GlyphInfo, Rectangle};
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(not(target_os = "emscripten"))]
+use std::path::{Path, PathBuf};
 
+#[cfg(not(feature = "gizlet-os"))]
 static INTER_REGULAR: &[u8] = include_bytes!("../../fonts/Inter-Regular.ttf");
+#[cfg(not(feature = "gizlet-os"))]
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../fonts/Inter-SemiBold.ttf");
+/// Kept on `gizlet-os` too (113 KiB) as a lightweight emergency fallback so
+/// text and measurements stay usable if `GIZLET_FONT_DIR` is unset or invalid,
+/// while stripping the other 4.64 MiB of unused bundled fonts.
 static SPACE_GROTESK_BOLD: &[u8] = include_bytes!("../../fonts/SpaceGrotesk-Bold.ttf");
+#[cfg(not(feature = "gizlet-os"))]
 static DROID_FALLBACK: &[u8] = include_bytes!("../../fonts/DroidSansFallbackFull.ttf");
 
 /// Fixed physical pixel heights used for font atlases.
 pub const FONT_BUCKETS: [u32; 4] = [20, 28, 38, 52];
 
 /// Codepoints from here on are drawn with the CJK face when using bundled fonts.
+#[cfg(not(feature = "gizlet-os"))]
 const CJK_START: i32 = 0x2E80;
 /// Private Use Area range where Gizlet Sans carries Phosphor icons.
 const PHOSPHOR_START: i32 = 0xE000;
 const PHOSPHOR_END: i32 = 0xF8FF;
 /// Transparent padding on each side of a packed glyph cell in the atlas.
 const PADDING: i32 = 2;
-/// Initial square dimension of each bucket's atlas texture.
+/// Initial square dimension of a body bucket's atlas texture.
 const INITIAL_ATLAS_SIZE: u32 = 1024;
+/// Initial square dimension of a sparse / display bucket's atlas texture.
+const SPARSE_ATLAS_SIZE: u32 = 512;
 /// Maximum square dimension a single bucket atlas will grow to.
 const MAX_ATLAS_SIZE: u32 = 4096;
-/// Maximum bucket height that inherits non-icon seed text on creation so large
-/// display buckets only rasterize characters actually shown at display sizes.
+/// Default maximum bucket height that inherits non-icon seed text on creation.
 const BODY_SEED_MAX_BUCKET: u32 = 28;
+/// Magic header + format version for `.r8` font atlas disk cache files.
+#[cfg(not(target_os = "emscripten"))]
+const CACHE_MAGIC: &[u8; 4] = b"GZF1";
+/// Maximum total bytes kept inside the font atlas disk cache directory.
+#[cfg(not(target_os = "emscripten"))]
+const CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Snaps a physical pixel size upward to one of [`FONT_BUCKETS`] (capped at 52).
 pub fn bucket_px(px: u32) -> u32 {
@@ -61,15 +79,35 @@ pub enum Weight {
 }
 
 impl Weight {
+    #[cfg(not(target_os = "emscripten"))]
+    fn tag(self) -> u8 {
+        match self {
+            Weight::Regular => 0,
+            Weight::Bold => 1,
+            Weight::Display => 2,
+        }
+    }
+
     /// The bundled face's cap midline as a fraction of its size. Use
     /// [`Fonts::midline`] for the active face's midline.
     pub fn midline(self) -> f32 {
-        static MIDLINES: std::sync::OnceLock<[f32; 3]> = std::sync::OnceLock::new();
-        let m =
-            MIDLINES.get_or_init(|| [Weight::Regular, Weight::Bold, Weight::Display].map(|w| cap_middle(w.latin())));
-        m[self as usize]
+        #[cfg(not(feature = "gizlet-os"))]
+        {
+            static MIDLINES: std::sync::OnceLock<[f32; 3]> = std::sync::OnceLock::new();
+            let m = MIDLINES
+                .get_or_init(|| [Weight::Regular, Weight::Bold, Weight::Display].map(|w| cap_middle(w.latin())));
+            m[self as usize]
+        }
+        #[cfg(feature = "gizlet-os")]
+        {
+            match self {
+                Weight::Regular | Weight::Bold => 0.5,
+                Weight::Display => 0.4969,
+            }
+        }
     }
 
+    #[cfg(not(feature = "gizlet-os"))]
     fn latin(self) -> &'static [u8] {
         match self {
             Weight::Regular => INTER_REGULAR,
@@ -79,8 +117,113 @@ impl Weight {
     }
 }
 
+/// Immutable font bytes: memory-mapped on Unix (avoids faulting 28 MiB of TTF
+/// pages on startup), heap-backed fallback on non-Unix platforms.
+enum FontBytes {
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    Mmap { ptr: *const u8, len: usize },
+    #[cfg(any(not(unix), target_os = "emscripten", test))]
+    #[allow(dead_code)]
+    Owned(Vec<u8>),
+}
+
+// SAFETY: `FontBytes::Mmap` maps a read-only private file region (`PROT_READ | MAP_PRIVATE`)
+// that is never mutated through `ptr` and unmapped only in `Drop`.
+unsafe impl Send for FontBytes {}
+unsafe impl Sync for FontBytes {}
+
+impl FontBytes {
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    fn open(path: &Path) -> Option<(Self, FontFingerprint)> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok()?;
+        if len < 12 {
+            return None;
+        }
+        let ptr =
+            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        let fp = FontFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        };
+        Some((Self::Mmap { ptr: ptr.cast::<u8>(), len }, fp))
+    }
+
+    #[cfg(all(not(unix), not(target_os = "emscripten")))]
+    fn open(path: &Path) -> Option<(Self, FontFingerprint)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < 12 {
+            return None;
+        }
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+        let fp = FontFingerprint {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_sec: mtime.as_secs() as i64,
+            mtime_nsec: mtime.subsec_nanos() as i64,
+        };
+        Some((Self::Owned(bytes), fp))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            #[cfg(all(unix, not(target_os = "emscripten")))]
+            Self::Mmap { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            #[cfg(any(not(unix), target_os = "emscripten", test))]
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Drop for FontBytes {
+    fn drop(&mut self) {
+        #[cfg(all(unix, not(target_os = "emscripten")))]
+        #[allow(irrefutable_let_patterns)]
+        if let Self::Mmap { ptr, len } = *self {
+            if !ptr.is_null() && len > 0 {
+                unsafe { libc::munmap(ptr.cast_mut().cast(), len) };
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct FontFingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+impl FontFingerprint {
+    fn hash_into(self, h: &mut Fnv1a) {
+        h.write_u64(self.dev);
+        h.write_u64(self.ino);
+        h.write_u64(self.size);
+        h.write_u64(self.mtime_sec as u64);
+        h.write_u64(self.mtime_nsec as u64);
+    }
+}
+
 struct RuntimeFace {
-    bytes: Vec<u8>,
+    bytes: FontBytes,
+    #[cfg(not(target_os = "emscripten"))]
+    fingerprint: FontFingerprint,
     /// Where text is centered, as a fraction of the size from the top.
     midline: f32,
     /// Where the middle of a Phosphor icon sits, as a fraction of the size from the top.
@@ -89,19 +232,32 @@ struct RuntimeFace {
 
 impl RuntimeFace {
     #[cfg(not(target_os = "emscripten"))]
-    fn load(path: &std::path::Path) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
-        let font = ttf_parser::Face::parse(&bytes, 0).ok()?;
-        if !bytes.starts_with(b"\0\x01\0\0") || font.tables().glyf.is_none() || font.glyph_index('?').is_none() {
+    fn load(path: &Path) -> Option<Self> {
+        let (bytes, fingerprint) = FontBytes::open(path)?;
+        let slice = bytes.as_slice();
+        if !slice.starts_with(b"\0\x01\0\0") {
             return None;
         }
+        // Single header/cmap parse via ttf-parser (touches only table directory,
+        // hhea, head, and cmap pages; leaves the multi-MiB glyf table unfaulted).
+        let font = ttf_parser::Face::parse(slice, 0).ok()?;
+        if font.tables().glyf.is_none() || font.glyph_index('?').is_none() {
+            return None;
+        }
+        let ascender = font.ascender() as f32;
+        let descender = font.descender() as f32;
+        let height = ascender - descender;
+        if height <= 0.0 {
+            return None;
+        }
+        let baseline = ascender / height;
+        let em = font.units_per_em() as f32 / height;
         // Gizlet Sans centers its capitals and Han characters together about
         // 0.375 em above the baseline, and the middle of Phosphor's square
         // icons 0.437 em above it.
-        let (baseline, em) = (baseline(&bytes), em(&bytes)?);
         let midline = baseline - 0.375 * em;
         let phosphor_middle = baseline - 0.437 * em;
-        Some(Self { bytes, midline, phosphor_middle })
+        Some(Self { bytes, fingerprint, midline, phosphor_middle })
     }
 }
 
@@ -115,7 +271,7 @@ impl RuntimeFonts {
         #[cfg(not(target_os = "emscripten"))]
         {
             let dir = std::env::var_os("GIZLET_FONT_DIR").filter(|dir| !dir.is_empty())?;
-            Self::load(std::path::Path::new(&dir))
+            Self::load(Path::new(&dir))
         }
         #[cfg(target_os = "emscripten")]
         {
@@ -124,7 +280,7 @@ impl RuntimeFonts {
     }
 
     #[cfg(not(target_os = "emscripten"))]
-    fn load(dir: &std::path::Path) -> Option<Self> {
+    fn load(dir: &Path) -> Option<Self> {
         Some(Self {
             regular: RuntimeFace::load(&dir.join("GizletSans-Regular.ttf"))?,
             bold: RuntimeFace::load(&dir.join("GizletSans-Bold.ttf"))?,
@@ -141,6 +297,7 @@ impl RuntimeFonts {
 
 /// The baseline as a fraction of the pixel height raylib scales a face to,
 /// from the `hhea` table: ascender / (ascender - descender).
+#[cfg(not(feature = "gizlet-os"))]
 fn baseline(font: &[u8]) -> f32 {
     let u16_at = |o: usize| font.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     let u32_at = |o: usize| font.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
@@ -159,29 +316,10 @@ fn baseline(font: &[u8]) -> f32 {
     0.8
 }
 
-/// The em as a fraction of the pixel height raylib scales a face to:
-/// unitsPerEm / (ascender - descender).
-#[cfg(not(target_os = "emscripten"))]
-fn em(font: &[u8]) -> Option<f32> {
-    let u16_at = |o: usize| font.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    let u32_at = |o: usize| font.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let table = |tag: &[u8; 4]| {
-        (0..u16_at(4)? as usize)
-            .map(|i| 12 + i * 16)
-            .find(|&e| font.get(e..e + 4) == Some(&tag[..]))
-            .and_then(|e| u32_at(e + 8))
-            .map(|o| o as usize)
-    };
-    let units = u16_at(table(b"head")? + 18)? as f32;
-    let hhea = table(b"hhea")?;
-    let height = u16_at(hhea + 4)? as i16 as f32 - u16_at(hhea + 6)? as i16 as f32;
-    (height > 0.0).then(|| units / height)
-}
-
 /// Where the middle of capital letters sits, as a fraction of the pixel
 /// height raylib scales a face to, measured from the top of the line (the
-/// ascender): (ascender - cap height / 2) / (ascender - descender). Text
-/// centered on this line looks centered, whatever its face.
+/// ascender): (ascender - cap height / 2) / (ascender - descender).
+#[cfg(not(feature = "gizlet-os"))]
 fn cap_middle(font: &[u8]) -> f32 {
     let u16_at = |o: usize| font.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     let u32_at = |o: usize| font.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
@@ -206,7 +344,7 @@ fn cap_middle(font: &[u8]) -> f32 {
 
 /// The glyphs of `codepoints` from `font`, rasterized at `px`, moved out of raylib's array.
 fn glyphs(font: &[u8], px: i32, codepoints: &[i32]) -> Vec<GlyphInfo> {
-    if codepoints.is_empty() {
+    if font.is_empty() || codepoints.is_empty() {
         return Vec::new();
     }
     let mut count = 0;
@@ -235,16 +373,24 @@ fn rasterize_glyphs(system: Option<&RuntimeFonts>, weight: Weight, px: u32, code
         return Vec::new();
     }
     match system {
-        Some(system) => glyphs(&system.face(weight).bytes, px as i32, codepoints),
+        Some(system) => glyphs(system.face(weight).bytes.as_slice(), px as i32, codepoints),
         None => {
-            let (latin, cjk): (Vec<i32>, Vec<i32>) = codepoints.iter().copied().partition(|&c| c < CJK_START);
-            let mut all = glyphs(weight.latin(), px as i32, &latin);
-            let shift = ((baseline(weight.latin()) - baseline(DROID_FALLBACK)) * px as f32).round() as i32;
-            for mut g in glyphs(DROID_FALLBACK, px as i32, &cjk) {
-                g.offsetY += shift;
-                all.push(g);
+            #[cfg(not(feature = "gizlet-os"))]
+            {
+                let (latin, cjk): (Vec<i32>, Vec<i32>) = codepoints.iter().copied().partition(|&c| c < CJK_START);
+                let mut all = glyphs(weight.latin(), px as i32, &latin);
+                let shift = ((baseline(weight.latin()) - baseline(DROID_FALLBACK)) * px as f32).round() as i32;
+                for mut g in glyphs(DROID_FALLBACK, px as i32, &cjk) {
+                    g.offsetY += shift;
+                    all.push(g);
+                }
+                all
             }
-            all
+            #[cfg(feature = "gizlet-os")]
+            {
+                let _ = weight;
+                glyphs(SPACE_GROTESK_BOLD, px as i32, codepoints)
+            }
         }
     }
 }
@@ -321,47 +467,75 @@ fn glyph_alpha_at(img: &ffi::Image, idx: usize) -> u8 {
     }
 }
 
-fn blit_glyph_rgba(img: &ffi::Image, dst: &mut [[u8; 4]], dst_w: usize, x: u32, y: u32) {
+fn blit_glyph_r8(img: &ffi::Image, dst: &mut [u8], dst_w: usize, x: u32, y: u32) {
     if img.data.is_null() || img.width <= 0 || img.height <= 0 {
         return;
     }
     let gw = img.width as usize;
     let gh = img.height as usize;
-    for row in 0..gh {
-        let dst_row = (y as usize + row) * dst_w + x as usize;
-        let src_row = row * gw;
-        for col in 0..gw {
-            dst[dst_row + col] = [255, 255, 255, glyph_alpha_at(img, src_row + col)];
-        }
-    }
-}
-
-fn glyph_to_rgba(img: &ffi::Image, scratch: &mut Vec<u8>) {
-    scratch.clear();
-    if img.data.is_null() || img.width <= 0 || img.height <= 0 {
-        return;
-    }
-    let n = (img.width as usize) * (img.height as usize);
-    scratch.reserve(n * 4);
-    if img.format == ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_GRAYSCALE as i32 {
-        let src = unsafe { std::slice::from_raw_parts(img.data as *const u8, n) };
-        for &a in src {
-            scratch.extend_from_slice(&[255, 255, 255, a]);
+    let gray = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_GRAYSCALE as i32;
+    if img.format == gray {
+        let src = unsafe { std::slice::from_raw_parts(img.data as *const u8, gw * gh) };
+        for row in 0..gh {
+            let dst_off = (y as usize + row) * dst_w + x as usize;
+            let src_off = row * gw;
+            dst[dst_off..dst_off + gw].copy_from_slice(&src[src_off..src_off + gw]);
         }
     } else {
-        for idx in 0..n {
-            scratch.extend_from_slice(&[255, 255, 255, glyph_alpha_at(img, idx)]);
+        for row in 0..gh {
+            let dst_row = (y as usize + row) * dst_w + x as usize;
+            let src_row = row * gw;
+            for col in 0..gw {
+                dst[dst_row + col] = glyph_alpha_at(img, src_row + col);
+            }
         }
     }
 }
 
-fn upload_rgba_texture(pixels: &mut [[u8; 4]], width: u32, height: u32) -> ffi::Texture2D {
-    let format = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
+fn blit_r8_rect(
+    src: &[u8],
+    src_w: usize,
+    sx: usize,
+    sy: usize,
+    gw: usize,
+    gh: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dx: usize,
+    dy: usize,
+) {
+    if gw == 0 || gh == 0 {
+        return;
+    }
+    for row in 0..gh {
+        let s_off = (sy + row) * src_w + sx;
+        let d_off = (dy + row) * dst_w + dx;
+        dst[d_off..d_off + gw].copy_from_slice(&src[s_off..s_off + gw]);
+    }
+}
+
+fn expand_r8_to_gray_alpha(src: &[u8], scratch: &mut Vec<u8>) {
+    scratch.clear();
+    scratch.reserve(src.len() * 2);
+    for &a in src {
+        scratch.push(255);
+        scratch.push(a);
+    }
+}
+
+/// Uploads a 1-byte alpha atlas to GPU as `PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA`
+/// (`[255, alpha]`: `GL_RG8` + `{R,R,R,G}` on GL 3.3, `GL_LUMINANCE_ALPHA` on
+/// GLES 3.0 & WebGL 1 — 2× less VRAM/bandwidth than RGBA8 and 100% compatible
+/// with raylib's default shader and direct `DrawTextEx` callers).
+fn upload_gray_alpha_texture(pixels_r8: &[u8], width: u32, height: u32) -> ffi::Texture2D {
+    let format = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA as i32;
     if !unsafe { ffi::IsWindowReady() } {
         return ffi::Texture2D { id: 0, width: width as i32, height: height as i32, mipmaps: 1, format };
     }
+    let mut ga = Vec::with_capacity(pixels_r8.len() * 2);
+    expand_r8_to_gray_alpha(pixels_r8, &mut ga);
     let image =
-        ffi::Image { data: pixels.as_mut_ptr().cast(), width: width as i32, height: height as i32, mipmaps: 1, format };
+        ffi::Image { data: ga.as_mut_ptr().cast(), width: width as i32, height: height as i32, mipmaps: 1, format };
     unsafe {
         let tex = ffi::LoadTextureFromImage(image);
         if tex.id != 0 {
@@ -372,28 +546,53 @@ fn upload_rgba_texture(pixels: &mut [[u8; 4]], width: u32, height: u32) -> ffi::
     }
 }
 
-/// One `(Weight, bucket_px)` shelf-packed atlas whose `GlyphInfo` and
-/// `Rectangle` buffers are owned by Rust.
-struct ShelfAtlas {
+fn build_lookup_tables(glyphs: &[GlyphInfo]) -> ([u16; 128], HashMap<i32, usize>, usize) {
+    let mut fallback = 0usize;
+    for (i, g) in glyphs.iter().enumerate() {
+        if g.value == '?' as i32 {
+            fallback = i;
+            break;
+        }
+    }
+    let mut ascii = [fallback.min(u16::MAX as usize) as u16; 128];
+    let mut map = HashMap::with_capacity(glyphs.len());
+    for (i, g) in glyphs.iter().enumerate() {
+        if (0..128).contains(&g.value) && i <= u16::MAX as usize {
+            ascii[g.value as usize] = i as u16;
+        } else {
+            map.insert(g.value, i);
+        }
+    }
+    (ascii, map, fallback)
+}
+
+/// CPU-prepared single-channel font atlas ready to upload onto the GPU thread
+/// without blocking `BeginDrawing()` (see [`Fonts::prepare_bucket_cpu`],
+/// [`Fonts::load_or_prepare_bucket_cpu`], and [`Fonts::install_prepared`]).
+pub struct PreparedAtlas {
+    weight: Weight,
     px: u32,
     max_dim: u32,
     packer: ShelfPacker,
-    texture: ffi::Texture2D,
-    /// Every codepoint currently backed by this atlas (plus unsupported ones
-    /// so we never re-query missing glyphs).
-    seen: HashSet<i32>,
-    /// Codepoints absent from the active font face; preserved across recycles.
-    unsupported: HashSet<i32>,
-    pending: Vec<i32>,
-    pending_set: HashSet<i32>,
+    pixels_r8: Vec<u8>,
     glyphs: Vec<GlyphInfo>,
     recs: Vec<Rectangle>,
+    unsupported: HashSet<i32>,
 }
 
-impl ShelfAtlas {
-    /// Builds a fresh atlas containing `initial_glyphs`, starting at `start_dim`
-    /// and doubling up to `max_dim` if needed before uploading once.
-    fn build(px: u32, mut initial_glyphs: Vec<GlyphInfo>, attempted: &[i32], start_dim: u32, max_dim: u32) -> Self {
+// SAFETY: `PreparedAtlas` stores only owned Rust vectors and value-copied
+// `GlyphInfo` entries whose `image.data` pointers are always null.
+unsafe impl Send for PreparedAtlas {}
+
+impl PreparedAtlas {
+    fn from_glyphs(
+        weight: Weight,
+        px: u32,
+        mut initial_glyphs: Vec<GlyphInfo>,
+        attempted: &[i32],
+        start_dim: u32,
+        max_dim: u32,
+    ) -> Self {
         let max_dim = max_dim.clamp(64, MAX_ATLAS_SIZE);
         let mut dim = start_dim.clamp(64, max_dim);
         let (packer, positions) = loop {
@@ -421,46 +620,330 @@ impl ShelfAtlas {
         let found: HashSet<i32> = initial_glyphs.iter().map(|g| g.value).collect();
         let unsupported: HashSet<i32> = attempted.iter().copied().filter(|cp| !found.contains(cp)).collect();
 
-        let mut pixels = vec![[255u8, 255, 255, 0]; (dim as usize) * (dim as usize)];
+        let mut pixels_r8 = vec![0u8; (dim as usize) * (dim as usize)];
         let mut glyphs = Vec::with_capacity(initial_glyphs.len());
         let mut recs = Vec::with_capacity(initial_glyphs.len());
-        let mut seen: HashSet<i32> = unsupported.clone();
         for (mut g, pos) in initial_glyphs.drain(..).zip(positions) {
             if let Some((x, y)) = pos {
                 let gw = g.image.width.max(0) as u32;
                 let gh = g.image.height.max(0) as u32;
                 if gw > 0 && gh > 0 {
-                    blit_glyph_rgba(&g.image, &mut pixels, dim as usize, x, y);
+                    blit_glyph_r8(&g.image, &mut pixels_r8, dim as usize, x, y);
                 }
                 recs.push(Rectangle { x: x as f32, y: y as f32, width: gw as f32, height: gh as f32 });
                 free_glyph_image(&mut g);
-                seen.insert(g.value);
                 glyphs.push(g);
             } else {
                 free_glyph_image(&mut g);
             }
         }
-        let texture = upload_rgba_texture(&mut pixels, dim, dim);
-        Self {
+        Self { weight, px, max_dim, packer, pixels_r8, glyphs, recs, unsupported }
+    }
+
+    pub fn weight(&self) -> Weight {
+        self.weight
+    }
+
+    pub fn px(&self) -> u32 {
+        self.px
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn serialize(&self, cache_key: u64) -> Vec<u8> {
+        let mut buf =
+            Vec::with_capacity(64 + self.glyphs.len() * 32 + self.unsupported.len() * 4 + self.pixels_r8.len());
+        buf.extend_from_slice(CACHE_MAGIC);
+        buf.extend_from_slice(&cache_key.to_le_bytes());
+        buf.push(self.weight.tag());
+        buf.extend_from_slice(&[0u8; 3]);
+        buf.extend_from_slice(&self.px.to_le_bytes());
+        buf.extend_from_slice(&self.max_dim.to_le_bytes());
+        buf.extend_from_slice(&self.packer.width.to_le_bytes());
+        buf.extend_from_slice(&self.packer.height.to_le_bytes());
+        buf.extend_from_slice(&self.packer.padding.to_le_bytes());
+        buf.extend_from_slice(&self.packer.cursor_x.to_le_bytes());
+        buf.extend_from_slice(&self.packer.cursor_y.to_le_bytes());
+        buf.extend_from_slice(&self.packer.row_h.to_le_bytes());
+        buf.extend_from_slice(&(self.glyphs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.unsupported.len() as u32).to_le_bytes());
+        for (g, r) in self.glyphs.iter().zip(&self.recs) {
+            buf.extend_from_slice(&g.value.to_le_bytes());
+            buf.extend_from_slice(&g.offsetX.to_le_bytes());
+            buf.extend_from_slice(&g.offsetY.to_le_bytes());
+            buf.extend_from_slice(&g.advanceX.to_le_bytes());
+            buf.extend_from_slice(&r.x.to_le_bytes());
+            buf.extend_from_slice(&r.y.to_le_bytes());
+            buf.extend_from_slice(&r.width.to_le_bytes());
+            buf.extend_from_slice(&r.height.to_le_bytes());
+        }
+        let mut unsup: Vec<i32> = self.unsupported.iter().copied().collect();
+        unsup.sort_unstable();
+        for cp in unsup {
+            buf.extend_from_slice(&cp.to_le_bytes());
+        }
+        buf.extend_from_slice(&self.pixels_r8);
+        let mut h = Fnv1a::new();
+        h.write_bytes(&buf);
+        buf.extend_from_slice(&h.finish().to_le_bytes());
+        buf
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn deserialize(data: &[u8], expected_key: u64, expected_weight: Weight, expected_px: u32) -> Option<Self> {
+        if data.len() < 64 {
+            return None;
+        }
+        let (payload, tail) = data.split_at(data.len() - 8);
+        let stored_sum = u64::from_le_bytes(tail.try_into().ok()?);
+        let mut h = Fnv1a::new();
+        h.write_bytes(payload);
+        if h.finish() != stored_sum {
+            return None;
+        }
+        if &payload[0..4] != CACHE_MAGIC {
+            return None;
+        }
+        let mut off = 4usize;
+        let read_u32 = |off: &mut usize| -> Option<u32> {
+            let b: [u8; 4] = payload.get(*off..*off + 4)?.try_into().ok()?;
+            *off += 4;
+            Some(u32::from_le_bytes(b))
+        };
+        let read_i32 = |off: &mut usize| -> Option<i32> { read_u32(off).map(|v| v as i32) };
+        let read_f32 = |off: &mut usize| -> Option<f32> { read_u32(off).map(f32::from_bits) };
+        let key_bytes: [u8; 8] = payload.get(off..off + 8)?.try_into().ok()?;
+        off += 8;
+        if u64::from_le_bytes(key_bytes) != expected_key {
+            return None;
+        }
+        let weight_tag = *payload.get(off)?;
+        off += 4;
+        if weight_tag != expected_weight.tag() {
+            return None;
+        }
+        let px = read_u32(&mut off)?;
+        let max_dim = read_u32(&mut off)?;
+        if px != expected_px || !(64..=MAX_ATLAS_SIZE).contains(&max_dim) {
+            return None;
+        }
+        let width = read_u32(&mut off)?;
+        let height = read_u32(&mut off)?;
+        let padding = read_u32(&mut off)?;
+        let cursor_x = read_u32(&mut off)?;
+        let cursor_y = read_u32(&mut off)?;
+        let row_h = read_u32(&mut off)?;
+        if width != height
+            || !(64..=MAX_ATLAS_SIZE).contains(&width)
+            || !width.is_power_of_two()
+            || padding != PADDING as u32
+        {
+            return None;
+        }
+        let glyph_count = read_u32(&mut off)? as usize;
+        let unsup_count = read_u32(&mut off)? as usize;
+        let pixel_bytes = (width as usize).checked_mul(height as usize)?;
+        let expected_len = off
+            .checked_add(glyph_count.checked_mul(32)?)?
+            .checked_add(unsup_count.checked_mul(4)?)?
+            .checked_add(pixel_bytes)?;
+        if payload.len() != expected_len {
+            return None;
+        }
+        let empty_img = ffi::Image { data: std::ptr::null_mut(), width: 0, height: 0, mipmaps: 0, format: 0 };
+        let mut glyphs = Vec::with_capacity(glyph_count);
+        let mut recs = Vec::with_capacity(glyph_count);
+        for _ in 0..glyph_count {
+            let value = read_i32(&mut off)?;
+            let offset_x = read_i32(&mut off)?;
+            let offset_y = read_i32(&mut off)?;
+            let advance_x = read_i32(&mut off)?;
+            let rx = read_f32(&mut off)?;
+            let ry = read_f32(&mut off)?;
+            let rw = read_f32(&mut off)?;
+            let rh = read_f32(&mut off)?;
+            glyphs.push(GlyphInfo {
+                value,
+                offsetX: offset_x,
+                offsetY: offset_y,
+                advanceX: advance_x,
+                image: empty_img,
+            });
+            recs.push(Rectangle { x: rx, y: ry, width: rw, height: rh });
+        }
+        let mut unsupported = HashSet::with_capacity(unsup_count);
+        for _ in 0..unsup_count {
+            unsupported.insert(read_i32(&mut off)?);
+        }
+        let pixels_r8 = payload[off..].to_vec();
+        Some(Self {
+            weight: expected_weight,
             px,
             max_dim,
-            packer,
-            texture,
-            seen,
-            unsupported,
-            pending: Vec::new(),
-            pending_set: HashSet::new(),
+            packer: ShelfPacker { width, height, padding, cursor_x, cursor_y, row_h },
+            pixels_r8,
             glyphs,
             recs,
+            unsupported,
+        })
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+struct Fnv1a(u64);
+
+#[cfg(not(target_os = "emscripten"))]
+impl Fnv1a {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
 
-    /// Appends `new_glyphs` incrementally via `UpdateTextureRec`, doubling only
-    /// this bucket if its shelf runs out of space, or recycling it with
-    /// `base_cps` + this batch once at `max_dim`. Returns true when any glyph
-    /// was packed or the texture was rebuilt.
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn prune_cache_dir(dir: &Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("r8") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let len = meta.len();
+        total = total.saturating_add(len);
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((path, len, mtime));
+    }
+    if total <= CACHE_MAX_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    for (path, len, _) in files {
+        if total <= CACHE_MAX_BYTES {
+            break;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(keep_name) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// One `(Weight, bucket_px)` shelf-packed atlas whose `GlyphInfo`, `Rectangle`,
+/// O(1) lookup tables, and 1-byte alpha mirror are owned by Rust.
+struct ShelfAtlas {
+    px: u32,
+    max_dim: u32,
+    packer: ShelfPacker,
+    pixels_r8: Vec<u8>,
+    texture: ffi::Texture2D,
+    /// Every codepoint currently backed by this atlas (plus unsupported ones
+    /// so we never re-query missing glyphs).
+    seen: HashSet<i32>,
+    /// Codepoints absent from the active font face; preserved across recycles.
+    unsupported: HashSet<i32>,
+    pending: Vec<i32>,
+    pending_set: HashSet<i32>,
+    glyphs: Vec<GlyphInfo>,
+    recs: Vec<Rectangle>,
+    ascii_index: [u16; 128],
+    glyph_index: HashMap<i32, usize>,
+    fallback_index: usize,
+    generation: u64,
+}
+
+impl ShelfAtlas {
+    fn from_prepared(prepared: PreparedAtlas) -> Self {
+        let texture = upload_gray_alpha_texture(&prepared.pixels_r8, prepared.packer.width, prepared.packer.height);
+        let mut seen: HashSet<i32> = HashSet::with_capacity(prepared.glyphs.len() + prepared.unsupported.len());
+        for &cp in &prepared.unsupported {
+            seen.insert(cp);
+        }
+        for g in &prepared.glyphs {
+            seen.insert(g.value);
+        }
+        let (ascii_index, glyph_index, fallback_index) = build_lookup_tables(&prepared.glyphs);
+        Self {
+            px: prepared.px,
+            max_dim: prepared.max_dim,
+            packer: prepared.packer,
+            pixels_r8: prepared.pixels_r8,
+            texture,
+            seen,
+            unsupported: prepared.unsupported,
+            pending: Vec::new(),
+            pending_set: HashSet::new(),
+            glyphs: prepared.glyphs,
+            recs: prepared.recs,
+            ascii_index,
+            glyph_index,
+            fallback_index,
+            generation: 1,
+        }
+    }
+
+    /// Builds a fresh atlas containing `initial_glyphs`, starting at `start_dim`
+    /// and doubling up to `max_dim` if needed before uploading once.
+    fn build(
+        weight: Weight,
+        px: u32,
+        initial_glyphs: Vec<GlyphInfo>,
+        attempted: &[i32],
+        start_dim: u32,
+        max_dim: u32,
+    ) -> Self {
+        Self::from_prepared(PreparedAtlas::from_glyphs(weight, px, initial_glyphs, attempted, start_dim, max_dim))
+    }
+
+    #[inline]
+    fn lookup_index(&self, cp: i32) -> usize {
+        if (0..128).contains(&cp) {
+            self.ascii_index[cp as usize] as usize
+        } else {
+            self.glyph_index.get(&cp).copied().unwrap_or(self.fallback_index)
+        }
+    }
+
+    fn insert_lookup(&mut self, cp: i32, idx: usize) {
+        if cp == '?' as i32 {
+            self.fallback_index = idx;
+            let (ascii, map, fallback) = build_lookup_tables(&self.glyphs);
+            self.ascii_index = ascii;
+            self.glyph_index = map;
+            self.fallback_index = fallback;
+            return;
+        }
+        if (0..128).contains(&cp) && idx <= u16::MAX as usize {
+            self.ascii_index[cp as usize] = idx as u16;
+        } else {
+            self.glyph_index.insert(cp, idx);
+        }
+    }
+
+    /// Appends `new_glyphs` incrementally with dirty-row batch `UpdateTextureRec`
+    /// (at most 1 upload per batch instead of 1 per glyph). On overflow below
+    /// `max_dim`, copies existing glyphs directly from `pixels_r8` without
+    /// re-rasterizing them; at `max_dim`, recycles with `base_cps + batch`.
     fn append_incremental(
         &mut self,
+        weight: Weight,
         mut new_glyphs: Vec<GlyphInfo>,
         attempted: &[i32],
         base_cps: &[i32],
@@ -477,9 +960,11 @@ impl ShelfAtlas {
             return false;
         }
         let batch_cps: Vec<i32> = new_glyphs.iter().map(|g| g.value).collect();
-        let mut scratch = Vec::new();
         let mut added = false;
         let mut overflow_at: Option<usize> = None;
+        let mut dirty_min_y = u32::MAX;
+        let mut dirty_max_y = 0u32;
+        let dim = self.packer.width;
 
         for (idx, g) in new_glyphs.iter_mut().enumerate() {
             let gw = g.image.width.max(0) as u32;
@@ -489,41 +974,132 @@ impl ShelfAtlas {
                 break;
             };
             let rec = Rectangle { x: x as f32, y: y as f32, width: gw as f32, height: gh as f32 };
-            if gw > 0 && gh > 0 && self.texture.id != 0 {
-                glyph_to_rgba(&g.image, &mut scratch);
-                unsafe { ffi::UpdateTextureRec(self.texture, rec, scratch.as_ptr().cast()) };
+            if gw > 0 && gh > 0 {
+                blit_glyph_r8(&g.image, &mut self.pixels_r8, dim as usize, x, y);
+                dirty_min_y = dirty_min_y.min(y);
+                dirty_max_y = dirty_max_y.max(y + gh);
             }
             free_glyph_image(g);
             self.seen.insert(g.value);
+            let new_idx = self.glyphs.len();
             self.glyphs.push(*g);
             self.recs.push(rec);
+            self.insert_lookup(g.value, new_idx);
             added = true;
         }
 
         if let Some(start) = overflow_at {
-            let remaining_cps: Vec<i32> = new_glyphs[start..].iter().map(|g| g.value).collect();
-            for g in &mut new_glyphs[start..] {
-                free_glyph_image(g);
-            }
+            let prev_gen = self.generation;
             let pending = std::mem::take(&mut self.pending);
             let pending_set = std::mem::take(&mut self.pending_set);
             if self.packer.width < self.max_dim {
-                let mut all_cps: Vec<i32> = Vec::with_capacity(self.glyphs.len() + remaining_cps.len());
-                all_cps.extend(self.glyphs.iter().map(|g| g.value));
-                all_cps.extend(remaining_cps);
-                let rebuilt_glyphs = rasterize_all(&all_cps);
-                let next_dim = (self.packer.width * 2).min(self.max_dim);
+                // Zero-rerasterize growth: blit existing glyphs from CPU shadow
+                // `pixels_r8` directly into a doubled atlas, then pack remaining
+                // newly-rasterized glyphs.
+                let mut next_dim = (self.packer.width * 2).min(self.max_dim);
+                let old_w = self.packer.width as usize;
+                let (new_packer, new_pixels, new_glyphs_out, new_recs_out) = loop {
+                    let mut p = ShelfPacker::new(next_dim, next_dim, PADDING as u32);
+                    let mut dst = vec![0u8; (next_dim as usize) * (next_dim as usize)];
+                    let mut out_g = Vec::with_capacity(self.glyphs.len() + new_glyphs.len() - start);
+                    let mut out_r = Vec::with_capacity(out_g.capacity());
+                    let mut fits = true;
+
+                    for (g, r) in self.glyphs.iter().zip(&self.recs) {
+                        let gw = r.width.round().max(0.0) as u32;
+                        let gh = r.height.round().max(0.0) as u32;
+                        if let Some((dx, dy)) = p.alloc(gw, gh) {
+                            blit_r8_rect(
+                                &self.pixels_r8,
+                                old_w,
+                                r.x.round().max(0.0) as usize,
+                                r.y.round().max(0.0) as usize,
+                                gw as usize,
+                                gh as usize,
+                                &mut dst,
+                                next_dim as usize,
+                                dx as usize,
+                                dy as usize,
+                            );
+                            out_g.push(*g);
+                            out_r.push(Rectangle { x: dx as f32, y: dy as f32, width: gw as f32, height: gh as f32 });
+                        } else if next_dim < self.max_dim {
+                            fits = false;
+                            break;
+                        }
+                    }
+
+                    if fits {
+                        for g in &new_glyphs[start..] {
+                            let gw = g.image.width.max(0) as u32;
+                            let gh = g.image.height.max(0) as u32;
+                            if let Some((dx, dy)) = p.alloc(gw, gh) {
+                                if gw > 0 && gh > 0 {
+                                    blit_glyph_r8(&g.image, &mut dst, next_dim as usize, dx, dy);
+                                }
+                                let mut clean = *g;
+                                clean.image = ffi::Image {
+                                    data: std::ptr::null_mut(),
+                                    width: 0,
+                                    height: 0,
+                                    mipmaps: 0,
+                                    format: 0,
+                                };
+                                out_g.push(clean);
+                                out_r.push(Rectangle {
+                                    x: dx as f32,
+                                    y: dy as f32,
+                                    width: gw as f32,
+                                    height: gh as f32,
+                                });
+                            } else if next_dim < self.max_dim {
+                                fits = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if fits {
+                        break (p, dst, out_g, out_r);
+                    }
+                    next_dim = (next_dim * 2).min(self.max_dim);
+                };
+
+                for g in &mut new_glyphs[start..] {
+                    free_glyph_image(g);
+                }
                 let unsupported = std::mem::take(&mut self.unsupported);
-                let mut grown = Self::build(self.px, rebuilt_glyphs, &all_cps, next_dim, self.max_dim);
-                grown.unsupported.extend(unsupported.iter().copied());
-                grown.seen.extend(unsupported);
-                grown.pending = pending;
-                grown.pending_set = pending_set;
-                // Replacing `*self` drops the previous `ShelfAtlas` and unloads its old texture.
+                let mut seen: HashSet<i32> = HashSet::with_capacity(new_glyphs_out.len() + unsupported.len());
+                for &cp in &unsupported {
+                    seen.insert(cp);
+                }
+                for g in &new_glyphs_out {
+                    seen.insert(g.value);
+                }
+                let (ascii_index, glyph_index, fallback_index) = build_lookup_tables(&new_glyphs_out);
+                let texture = upload_gray_alpha_texture(&new_pixels, next_dim, next_dim);
+                let grown = Self {
+                    px: self.px,
+                    max_dim: self.max_dim,
+                    packer: new_packer,
+                    pixels_r8: new_pixels,
+                    texture,
+                    seen,
+                    unsupported,
+                    pending,
+                    pending_set,
+                    glyphs: new_glyphs_out,
+                    recs: new_recs_out,
+                    ascii_index,
+                    glyph_index,
+                    fallback_index,
+                    generation: prev_gen.wrapping_add(1),
+                };
                 *self = grown;
             } else {
-                // Already at `max_dim`: recycle this bucket with base glyphs +
-                // the current batch so newer screens never get stuck on `?`.
+                for g in &mut new_glyphs[start..] {
+                    free_glyph_image(g);
+                }
                 let mut reset_cps: Vec<i32> = Vec::with_capacity(base_cps.len() + batch_cps.len());
                 let mut dedup = HashSet::with_capacity(base_cps.len() + batch_cps.len());
                 for &cp in base_cps.iter().chain(batch_cps.iter()) {
@@ -533,14 +1109,30 @@ impl ShelfAtlas {
                 }
                 let rebuilt_glyphs = rasterize_all(&reset_cps);
                 let unsupported = std::mem::take(&mut self.unsupported);
-                let mut recycled = Self::build(self.px, rebuilt_glyphs, &reset_cps, self.max_dim, self.max_dim);
+                let mut recycled = Self::build(weight, self.px, rebuilt_glyphs, &reset_cps, self.max_dim, self.max_dim);
                 recycled.unsupported.extend(unsupported.iter().copied());
                 recycled.seen.extend(unsupported);
                 recycled.pending = pending;
                 recycled.pending_set = pending_set;
+                recycled.generation = prev_gen.wrapping_add(1);
                 *self = recycled;
             }
             return true;
+        }
+
+        // Batch-upload ONLY the dirty horizontal band in a single UpdateTextureRec call.
+        if dirty_min_y < dirty_max_y && self.texture.id != 0 {
+            let y0 = dirty_min_y;
+            let h = dirty_max_y - dirty_min_y;
+            let row_start = (y0 as usize) * (dim as usize);
+            let row_end = (dirty_max_y as usize) * (dim as usize);
+            let mut scratch = Vec::with_capacity((row_end - row_start) * 2);
+            expand_r8_to_gray_alpha(&self.pixels_r8[row_start..row_end], &mut scratch);
+            let band = Rectangle { x: 0.0, y: y0 as f32, width: dim as f32, height: h as f32 };
+            unsafe { ffi::UpdateTextureRec(self.texture, band, scratch.as_ptr().cast()) };
+        }
+        if added {
+            self.generation = self.generation.wrapping_add(1);
         }
         added
     }
@@ -554,6 +1146,125 @@ impl ShelfAtlas {
             recs: self.recs.as_mut_ptr(),
             glyphs: self.glyphs.as_mut_ptr(),
         }
+    }
+
+    /// O(1) per-character text width measurement matching raylib's `MeasureTextEx`
+    /// with `spacing = 0.0`.
+    fn measure(&self, text: &str, font_size: f32) -> f32 {
+        if text.is_empty() || self.glyphs.is_empty() {
+            return 0.0;
+        }
+        let scale_factor = font_size / self.px as f32;
+        let mut line_w = 0.0f32;
+        let mut max_w = 0.0f32;
+        for c in text.chars() {
+            if c == '\n' {
+                if line_w > max_w {
+                    max_w = line_w;
+                }
+                line_w = 0.0;
+                continue;
+            }
+            let idx = self.lookup_index(c as i32);
+            let g = &self.glyphs[idx];
+            if g.advanceX > 0 {
+                line_w += g.advanceX as f32;
+            } else {
+                line_w += self.recs[idx].width + g.offsetX as f32;
+            }
+        }
+        if line_w > max_w {
+            max_w = line_w;
+        }
+        max_w * scale_factor
+    }
+
+    /// O(1) per-character text drawing via a single `RL_QUADS` batch matching
+    /// raylib's `DrawTextEx(..., spacing = 0.0)` and returning the measured width
+    /// in the same pass (zero `CString`, zero `GetGlyphIndex` linear scan).
+    fn draw_quads(&self, text: &str, x: f32, y: f32, font_size: f32, tint: ffi::Color) -> f32 {
+        if text.is_empty() || self.glyphs.is_empty() {
+            return 0.0;
+        }
+        let scale_factor = font_size / self.px as f32;
+        let pad = PADDING as f32;
+        let can_draw = self.texture.id != 0 && tint.a != 0;
+        let inv_w = if self.texture.width > 0 { 1.0 / self.texture.width as f32 } else { 0.0 };
+        let inv_h = if self.texture.height > 0 { 1.0 / self.texture.height as f32 } else { 0.0 };
+        let line_step = font_size + 2.0;
+
+        let mut offset_x = 0.0f32;
+        let mut offset_y = 0.0f32;
+        let mut measure_line = 0.0f32;
+        let mut measure_max = 0.0f32;
+
+        if can_draw {
+            unsafe {
+                ffi::rlSetTexture(self.texture.id);
+                ffi::rlBegin(ffi::RL_QUADS as i32);
+                ffi::rlNormal3f(0.0, 0.0, 1.0);
+                ffi::rlColor4ub(tint.r, tint.g, tint.b, tint.a);
+            }
+        }
+
+        for c in text.chars() {
+            if c == '\n' {
+                if measure_line > measure_max {
+                    measure_max = measure_line;
+                }
+                measure_line = 0.0;
+                offset_x = 0.0;
+                offset_y += line_step;
+                continue;
+            }
+            let cp = c as i32;
+            let idx = self.lookup_index(cp);
+            let g = &self.glyphs[idx];
+            let rec = self.recs[idx];
+
+            if can_draw && c != ' ' && c != '\t' && rec.width > 0.0 && rec.height > 0.0 {
+                let x0 = x + offset_x + (g.offsetX as f32 - pad) * scale_factor;
+                let y0 = y + offset_y + (g.offsetY as f32 - pad) * scale_factor;
+                let x1 = x0 + (rec.width + 2.0 * pad) * scale_factor;
+                let y1 = y0 + (rec.height + 2.0 * pad) * scale_factor;
+                let u0 = (rec.x - pad) * inv_w;
+                let v0 = (rec.y - pad) * inv_h;
+                let u1 = (rec.x + rec.width + pad) * inv_w;
+                let v1 = (rec.y + rec.height + pad) * inv_h;
+                unsafe {
+                    ffi::rlCheckRenderBatchLimit(4);
+                    ffi::rlTexCoord2f(u0, v0);
+                    ffi::rlVertex2f(x0, y0);
+                    ffi::rlTexCoord2f(u0, v1);
+                    ffi::rlVertex2f(x0, y1);
+                    ffi::rlTexCoord2f(u1, v1);
+                    ffi::rlVertex2f(x1, y1);
+                    ffi::rlTexCoord2f(u1, v0);
+                    ffi::rlVertex2f(x1, y0);
+                }
+            }
+
+            if g.advanceX > 0 {
+                let adv = g.advanceX as f32;
+                offset_x += adv * scale_factor;
+                measure_line += adv;
+            } else {
+                offset_x += rec.width * scale_factor;
+                measure_line += rec.width + g.offsetX as f32;
+            }
+        }
+
+        if can_draw {
+            unsafe {
+                ffi::rlEnd();
+                ffi::rlSetTexture(0);
+            }
+        }
+
+        if measure_line > measure_max {
+            measure_max = measure_line;
+        }
+        measure_max * scale_factor
     }
 }
 
@@ -571,12 +1282,15 @@ pub struct Fonts {
     base_codepoints: BTreeSet<i32>,
     phosphor_seed: BTreeSet<i32>,
     body_seed: BTreeSet<i32>,
+    body_seed_max_bucket: u32,
     faces: HashMap<(Weight, u32), ShelfAtlas>,
     pending_unbuilt: HashMap<(Weight, u32), Vec<i32>>,
     pending_unbuilt_set: HashMap<(Weight, u32), HashSet<i32>>,
     generation: u64,
     initial_atlas_size: u32,
     max_atlas_size: u32,
+    #[cfg(not(target_os = "emscripten"))]
+    cache_dir: Option<PathBuf>,
 }
 
 impl Fonts {
@@ -590,12 +1304,15 @@ impl Fonts {
             base_codepoints,
             phosphor_seed: BTreeSet::new(),
             body_seed: BTreeSet::new(),
+            body_seed_max_bucket: BODY_SEED_MAX_BUCKET,
             faces: HashMap::new(),
             pending_unbuilt: HashMap::new(),
             pending_unbuilt_set: HashMap::new(),
             generation: 0,
             initial_atlas_size: INITIAL_ATLAS_SIZE,
             max_atlas_size: MAX_ATLAS_SIZE,
+            #[cfg(not(target_os = "emscripten"))]
+            cache_dir: None,
         };
         for s in seed {
             fonts.ensure(s);
@@ -603,10 +1320,60 @@ impl Fonts {
         fonts
     }
 
-    /// Bumps whenever font atlases are created, incrementally updated, grown or
-    /// cleared, so cached off-screen targets containing text know to repaint.
+    /// Configures a directory where freshly built bucket atlases are cached as
+    /// 1-byte `.r8` files for instant subsequent cold/warm startups.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn set_cache_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.cache_dir = Some(dir.into());
+    }
+
+    /// Replaces the non-icon body seed set (e.g. after switching UI language)
+    /// and queues newly added characters into active body buckets.
+    pub fn reset_seed<'a>(&mut self, seed: impl IntoIterator<Item = &'a str>) {
+        self.body_seed.clear();
+        for s in seed {
+            self.ensure(s);
+        }
+    }
+
+    /// Sets the maximum pixel bucket that inherits body seed glyphs on creation.
+    pub fn set_body_seed_max_bucket(&mut self, px: u32) {
+        let b = bucket_px(px).clamp(BODY_SEED_MAX_BUCKET, 38);
+        if b > self.body_seed_max_bucket {
+            self.body_seed_max_bucket = b;
+            for (&(_, bucket), atlas) in self.faces.iter_mut() {
+                if bucket <= self.body_seed_max_bucket {
+                    for &cp in &self.body_seed {
+                        if !atlas.seen.contains(&cp) && atlas.pending_set.insert(cp) {
+                            atlas.pending.push(cp);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.body_seed_max_bucket = b;
+        }
+    }
+
+    /// Adjusts the body seed bucket to cover 24 lu body copy at `(scale, dpi)`
+    /// (e.g. `28 px` on 640×480 R36S, `38 px` on 1024×768 R36MAX2).
+    pub fn sync_body_bucket_for_scale(&mut self, scale: f32, dpi: f32) {
+        let px = (24.0 * scale * dpi).ceil().max(1.0) as u32;
+        self.set_body_seed_max_bucket(px);
+    }
+
+    /// Bumps whenever any font atlas is created, incrementally updated, grown
+    /// or cleared. Prefer [`Fonts::bucket_generation`] for off-screen targets
+    /// that only depend on specific buckets.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Monotonic generation counter for the specific `(weight, px)` bucket.
+    /// Unrelated buckets (e.g. Toast or page title fonts) do not bump it.
+    pub fn bucket_generation(&self, weight: Weight, px: u32) -> u64 {
+        let key = self.bucket_key(weight, px);
+        self.faces.get(&key).map_or(0, |a| a.generation)
     }
 
     /// Where the active face's text is centered, as a fraction of its size
@@ -640,11 +1407,20 @@ impl Fonts {
         (self.effective_weight(weight), bucket_px(px))
     }
 
+    fn start_dim_for(&self, bucket: u32) -> u32 {
+        if bucket <= self.body_seed_max_bucket {
+            self.initial_atlas_size
+        } else {
+            self.initial_atlas_size.min(SPARSE_ATLAS_SIZE)
+        }
+    }
+
     /// Records the characters of `text` into the shared seed sets (Phosphor
-    /// icons for all buckets, other characters for body buckets ≤ 28 px) and
-    /// queues any missing glyphs into matching already-built buckets.
+    /// icons for all buckets, other characters for body buckets ≤ `body_seed_max_bucket`)
+    /// and queues any missing glyphs into matching already-built buckets.
     pub fn ensure(&mut self, text: &str) -> bool {
         let mut any_new = false;
+        let max_body = self.body_seed_max_bucket;
         for c in text.chars() {
             if c.is_control() {
                 continue;
@@ -668,7 +1444,7 @@ impl Fonts {
                     any_new = true;
                 }
                 for (&(_, bucket), atlas) in self.faces.iter_mut() {
-                    if bucket <= BODY_SEED_MAX_BUCKET && !atlas.seen.contains(&cp) && atlas.pending_set.insert(cp) {
+                    if bucket <= max_body && !atlas.seen.contains(&cp) && atlas.pending_set.insert(cp) {
                         atlas.pending.push(cp);
                         any_new = true;
                     }
@@ -704,6 +1480,7 @@ impl Fonts {
         } else {
             let entry = self.pending_unbuilt.entry(key).or_default();
             let set = self.pending_unbuilt_set.entry(key).or_default();
+            let max_body = self.body_seed_max_bucket;
             for c in text.chars() {
                 if c.is_control() {
                     continue;
@@ -711,7 +1488,7 @@ impl Fonts {
                 let cp = c as i32;
                 let seeded = self.base_codepoints.contains(&cp)
                     || self.phosphor_seed.contains(&cp)
-                    || (key.1 <= BODY_SEED_MAX_BUCKET && self.body_seed.contains(&cp));
+                    || (key.1 <= max_body && self.body_seed.contains(&cp));
                 if !seeded && set.insert(cp) {
                     entry.push(cp);
                 }
@@ -739,12 +1516,11 @@ impl Fonts {
     }
 
     fn initial_codepoints_for(&self, bucket: u32, extra: &[i32]) -> Vec<i32> {
-        // Keep ASCII first so raylib's linear `GetGlyphIndex` resolves common
-        // Latin characters and digits immediately.
+        let include_body = bucket <= self.body_seed_max_bucket;
         let mut out = Vec::with_capacity(
             self.base_codepoints.len()
                 + self.phosphor_seed.len()
-                + if bucket <= BODY_SEED_MAX_BUCKET { self.body_seed.len() } else { 0 }
+                + if include_body { self.body_seed.len() } else { 0 }
                 + extra.len(),
         );
         let mut seen = HashSet::with_capacity(out.capacity());
@@ -758,7 +1534,7 @@ impl Fonts {
                 out.push(cp);
             }
         }
-        if bucket <= BODY_SEED_MAX_BUCKET {
+        if include_body {
             for &cp in &self.body_seed {
                 if seen.insert(cp) {
                     out.push(cp);
@@ -773,10 +1549,114 @@ impl Fonts {
         out
     }
 
+    #[cfg(not(target_os = "emscripten"))]
+    fn cache_key_for(&self, key: (Weight, u32), cps: &[i32]) -> u64 {
+        let mut h = Fnv1a::new();
+        h.write_bytes(CACHE_MAGIC);
+        if let Some(sys) = &self.system {
+            h.write_u64(1);
+            sys.face(key.0).fingerprint.hash_into(&mut h);
+        } else {
+            h.write_u64(if cfg!(feature = "gizlet-os") { 2 } else { 0 });
+        }
+        h.write_u64(key.0.tag() as u64);
+        h.write_u64(key.1 as u64);
+        h.write_u64(self.start_dim_for(key.1) as u64);
+        h.write_u64(self.max_atlas_size as u64);
+        h.write_u64(cps.len() as u64);
+        for &cp in cps {
+            h.write_u64(cp as u32 as u64);
+        }
+        h.finish()
+    }
+
+    /// Rasterizes and shelf-packs a bucket purely on the CPU (no GL calls).
+    pub fn prepare_bucket_cpu(&self, weight: Weight, px: u32, extra: &[char]) -> PreparedAtlas {
+        let key = self.bucket_key(weight, px);
+        let extra_cps: Vec<i32> = extra.iter().filter(|c| !c.is_control()).map(|&c| c as i32).collect();
+        let cps = self.initial_codepoints_for(key.1, &extra_cps);
+        let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
+        PreparedAtlas::from_glyphs(key.0, key.1, initial, &cps, self.start_dim_for(key.1), self.max_atlas_size)
+    }
+
+    /// Loads a CPU-prepared bucket from `cache_dir` when its fingerprint + seed
+    /// hash match, otherwise rasterizes on CPU and atomically writes the `.r8`
+    /// cache file. Safe to run before `InitWindow()` (zero GL calls).
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn load_or_prepare_bucket_cpu(
+        &self,
+        cache_dir: &Path,
+        weight: Weight,
+        px: u32,
+        extra: &[char],
+    ) -> PreparedAtlas {
+        let key = self.bucket_key(weight, px);
+        let extra_cps: Vec<i32> = extra.iter().filter(|c| !c.is_control()).map(|&c| c as i32).collect();
+        let cps = self.initial_codepoints_for(key.1, &extra_cps);
+        self.load_or_prepare_cps(cache_dir, key, &cps)
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn load_or_prepare_cps(&self, cache_dir: &Path, key: (Weight, u32), cps: &[i32]) -> PreparedAtlas {
+        let cache_key = self.cache_key_for(key, cps);
+        let filename = format!("{cache_key:016x}.r8");
+        let path = cache_dir.join(&filename);
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(prepared) = PreparedAtlas::deserialize(&bytes, cache_key, key.0, key.1) {
+                return prepared;
+            }
+        }
+        let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, cps);
+        let prepared =
+            PreparedAtlas::from_glyphs(key.0, key.1, initial, cps, self.start_dim_for(key.1), self.max_atlas_size);
+        if std::fs::create_dir_all(cache_dir).is_ok() {
+            let tmp = cache_dir.join(format!("{filename}.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, prepared.serialize(cache_key)).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                } else {
+                    prune_cache_dir(cache_dir, &filename);
+                }
+            }
+        }
+        prepared
+    }
+
+    /// Uploads a CPU-prepared bucket to GPU and installs it into `Fonts`.
+    /// Must be called on the GL thread before `BeginDrawing()`.
+    pub fn install_prepared(&mut self, prepared: PreparedAtlas) {
+        let key = (self.effective_weight(prepared.weight), prepared.px);
+        let mut atlas = ShelfAtlas::from_prepared(prepared);
+        if let Some(extra) = self.pending_unbuilt.remove(&key) {
+            self.pending_unbuilt_set.remove(&key);
+            for cp in extra {
+                if !atlas.seen.contains(&cp) && atlas.pending_set.insert(cp) {
+                    atlas.pending.push(cp);
+                }
+            }
+        }
+        if let Some(old) = self.faces.get(&key) {
+            atlas.generation = old.generation.wrapping_add(1);
+        }
+        self.faces.insert(key, atlas);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn build_bucket(&mut self, key: (Weight, u32), extra: &[i32]) {
         let cps = self.initial_codepoints_for(key.1, extra);
-        let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
-        let atlas = ShelfAtlas::build(key.1, initial, &cps, self.initial_atlas_size, self.max_atlas_size);
+        #[cfg(not(target_os = "emscripten"))]
+        let atlas = if let Some(dir) = self.cache_dir.as_deref() {
+            let prepared = self.load_or_prepare_cps(dir, key, &cps);
+            ShelfAtlas::from_prepared(prepared)
+        } else {
+            let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
+            ShelfAtlas::build(key.0, key.1, initial, &cps, self.start_dim_for(key.1), self.max_atlas_size)
+        };
+        #[cfg(target_os = "emscripten")]
+        let atlas = {
+            let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
+            ShelfAtlas::build(key.0, key.1, initial, &cps, self.start_dim_for(key.1), self.max_atlas_size)
+        };
         self.faces.insert(key, atlas);
     }
 
@@ -813,7 +1693,7 @@ impl Fonts {
             let pending = std::mem::take(&mut atlas.pending);
             atlas.pending_set.clear();
             let new_glyphs = rasterize_glyphs(system, weight, bucket, &pending);
-            if atlas.append_incremental(new_glyphs, &pending, &base_recycle, |all| {
+            if atlas.append_incremental(weight, new_glyphs, &pending, &base_recycle, |all| {
                 rasterize_glyphs(system, weight, bucket, all)
             }) {
                 changed = true;
@@ -835,15 +1715,43 @@ impl Fonts {
         self.pending_unbuilt_set.clear();
     }
 
-    /// The atlas for `weight` rasterized at the snapped bucket for `px` physical pixels.
-    pub fn face(&mut self, weight: Weight, px: u32) -> ffi::Font {
-        let key = self.bucket_key(weight, px);
+    fn ensure_atlas(&mut self, key: (Weight, u32)) -> &mut ShelfAtlas {
         if !self.faces.contains_key(&key) {
             let extra = self.pending_unbuilt.remove(&key).unwrap_or_default();
             self.pending_unbuilt_set.remove(&key);
             self.build_bucket(key, &extra);
         }
-        self.faces.get_mut(&key).unwrap().font()
+        self.faces.get_mut(&key).unwrap()
+    }
+
+    /// The atlas for `weight` rasterized at the snapped bucket for `px` physical pixels.
+    pub fn face(&mut self, weight: Weight, px: u32) -> ffi::Font {
+        let key = self.bucket_key(weight, px);
+        self.ensure_atlas(key).font()
+    }
+
+    /// Measures `text` at `font_size` pixels using O(1) Rust glyph lookup
+    /// (avoids raylib's O(N) `GetGlyphIndex` scan and CString allocation).
+    pub fn measure_text(&mut self, weight: Weight, px: u32, text: &str, font_size: f32) -> f32 {
+        let key = self.bucket_key(weight, px);
+        self.ensure_atlas(key).measure(text, font_size)
+    }
+
+    /// Draws `text` at `(x, y)` in physical/window coordinates using O(1) Rust
+    /// glyph lookup in a single `RL_QUADS` batch and returns its measured width.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_text_quads(
+        &mut self,
+        weight: Weight,
+        px: u32,
+        text: &str,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        tint: ffi::Color,
+    ) -> f32 {
+        let key = self.bucket_key(weight, px);
+        self.ensure_atlas(key).draw_quads(text, x, y, font_size, tint)
     }
 }
 
@@ -858,6 +1766,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(feature = "gizlet-os"))]
     fn reads_baselines() {
         for font in [INTER_REGULAR, INTER_SEMIBOLD, SPACE_GROTESK_BOLD, DROID_FALLBACK] {
             let b = baseline(font);
@@ -866,6 +1775,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "gizlet-os"))]
     fn midlines_are_the_middle_of_capitals() {
         // Inter: (1984 - 1490 / 2) / (1984 + 494); Space Grotesk: (984 - 350) / 1276.
         assert!((Weight::Regular.midline() - 0.5).abs() < 1e-3);
@@ -889,24 +1799,20 @@ mod tests {
     #[test]
     fn shelf_packer_wraps_rows_and_detects_overflow() {
         let mut p = ShelfPacker::new(64, 64, 2);
-        // Zero-area glyph stays inside the reserved transparent cell.
         assert_eq!(p.alloc(0, 0), Some((2, 2)));
         let a = p.alloc(20, 20).unwrap();
         let b = p.alloc(20, 24).unwrap();
-        // Both fit on the first row (4 + 24 + 24 = 52 <= 64).
         assert_eq!(a, (6, 2));
         assert_eq!(b, (30, 2));
-        // Third glyph wraps to the next shelf (row_h = 24 + 4 = 28).
         let c = p.alloc(20, 20).unwrap();
         assert_eq!(c, (2, 30));
-        // A taller glyph cannot fit in the remaining vertical space (28 + 24 = 52, 28 + 40 = 68 > 64).
         assert_eq!(p.alloc(60, 40), None);
     }
 
     #[test]
+    #[cfg(not(feature = "gizlet-os"))]
     fn buckets_reuse_atlases_and_keep_large_buckets_free_of_body_seed() {
         let mut fonts = Fonts::new(["正文种子汉字不应进入大字号桶"]);
-        // Two pixel heights in the same bucket share one face.
         let f1 = fonts.face(Weight::Regular, 22);
         let f2 = fonts.face(Weight::Regular, 28);
         assert_eq!(f1.baseSize, 28);
@@ -914,7 +1820,6 @@ mod tests {
         assert_eq!(fonts.faces.len(), 1);
         assert!(fonts.faces[&(Weight::Regular, 28)].seen.contains(&('正' as i32)));
 
-        // Large display bucket (52 px) ignores body seed and only packs what it needs.
         fonts.ensure_for(Weight::Bold, 44, "游戏");
         assert!(fonts.has_pending());
         assert!(fonts.rebuild_if_needed());
@@ -923,15 +1828,38 @@ mod tests {
         assert!(big.seen.contains(&('游' as i32)));
         assert!(big.seen.contains(&('戏' as i32)));
         assert!(!big.seen.contains(&('正' as i32)));
+        assert_eq!(big.packer.width, SPARSE_ATLAS_SIZE);
     }
 
     #[test]
+    #[cfg(not(feature = "gizlet-os"))]
+    fn scale_aware_body_bucket_seeds_38px_for_1024x768() {
+        let mut fonts = Fonts::new(["掌机高清正文"]);
+        fonts.sync_body_bucket_for_scale(1.28, 1.0);
+        let _ = fonts.face(Weight::Regular, 31);
+        assert!(fonts.faces[&(Weight::Regular, 38)].seen.contains(&('掌' as i32)));
+    }
+
+    #[test]
+    #[cfg(not(feature = "gizlet-os"))]
+    fn bucket_generation_isolates_unrelated_buckets() {
+        let mut fonts = Fonts::new(std::iter::empty());
+        let _ = fonts.face(Weight::Regular, 28);
+        let _ = fonts.face(Weight::Bold, 52);
+        let g28 = fonts.bucket_generation(Weight::Regular, 28);
+        let g52 = fonts.bucket_generation(Weight::Bold, 52);
+        fonts.ensure_for(Weight::Bold, 52, "新标题");
+        assert!(fonts.rebuild_if_needed());
+        assert_eq!(fonts.bucket_generation(Weight::Regular, 28), g28);
+        assert!(fonts.bucket_generation(Weight::Bold, 52) > g52);
+    }
+
+    #[test]
+    #[cfg(not(feature = "gizlet-os"))]
     fn incremental_updates_append_without_clearing_other_buckets_and_grow_on_overflow() {
         let mut fonts = Fonts::new(std::iter::empty());
-        // Force a tiny starting atlas so adding a handful of CJK glyphs triggers growth.
         fonts.initial_atlas_size = 128;
 
-        // Build two buckets: 20 px and 38 px.
         let _ = fonts.face(Weight::Regular, 20);
         let _ = fonts.face(Weight::Bold, 38);
         let initial_20_count = fonts.faces[&(Weight::Regular, 20)].glyphs.len();
@@ -939,7 +1867,6 @@ mod tests {
         let initial_38_dim = fonts.faces[&(Weight::Bold, 38)].packer.width;
         let gen0 = fonts.generation();
 
-        // Small incremental batch fits in-place without growing the atlas.
         let small = "自助大胃王";
         assert!(fonts.ensure_for(Weight::Bold, 38, small));
         assert!(fonts.has_pending_for(Weight::Bold, 38, small));
@@ -948,8 +1875,8 @@ mod tests {
         assert!(!fonts.has_pending());
         assert_eq!(fonts.faces[&(Weight::Bold, 38)].packer.width, initial_38_dim);
         assert_eq!(fonts.faces[&(Weight::Bold, 38)].glyphs.len(), initial_38_count + 5);
+        assert!(fonts.measure_text(Weight::Bold, 38, small, 38.0) > 0.0);
 
-        // Large batch of CJK glyphs overflows the 38 px atlas and doubles only that bucket.
         let overflow: String = (0x4E00u32..0x4F20u32).filter_map(char::from_u32).collect();
         let gen1 = fonts.generation();
         assert!(fonts.ensure_for(Weight::Bold, 38, &overflow));
@@ -958,17 +1885,14 @@ mod tests {
         assert!(!fonts.has_pending());
         assert!(!fonts.has_pending_for(Weight::Bold, 38, &overflow));
 
-        // 38 px grew in place and preserved ASCII, the first batch, and all overflow glyphs.
         let big = &fonts.faces[&(Weight::Bold, 38)];
         assert!(big.packer.width > initial_38_dim, "expected growth beyond {initial_38_dim}");
         assert!(big.glyphs.iter().any(|g| g.value == '?' as i32));
         for ch in small.chars().chain(overflow.chars()) {
             assert!(big.seen.contains(&(ch as i32)));
         }
-        // 20 px bucket was completely untouched.
         assert_eq!(fonts.faces[&(Weight::Regular, 20)].glyphs.len(), initial_20_count);
 
-        // Unrepresentable characters are tried once and marked seen so they never loop.
         assert!(fonts.ensure_for(Weight::Bold, 38, "🚀"));
         fonts.rebuild_if_needed();
         assert!(!fonts.ensure_for(Weight::Bold, 38, "🚀"));
@@ -976,9 +1900,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "gizlet-os"))]
     fn max_capacity_bucket_recycles_for_new_glyphs_while_keeping_unsupported_seen() {
         let mut fonts = Fonts::new(std::iter::empty());
-        // Cap the bucket at 512×512 so adding a second large CJK wave hits max capacity.
         fonts.initial_atlas_size = 512;
         fonts.max_atlas_size = 512;
         let _ = fonts.face(Weight::Bold, 38);
@@ -996,19 +1920,32 @@ mod tests {
 
         let big = &fonts.faces[&(Weight::Bold, 38)];
         assert_eq!(big.packer.width, 512);
-        // Wave2's glyphs are packed in the recycled atlas (not silently dropped).
         let first_w2 = wave2.chars().next().unwrap() as i32;
         let last_w2 = wave2.chars().last().unwrap() as i32;
         assert!(big.glyphs.iter().any(|g| g.value == first_w2));
         assert!(big.glyphs.iter().any(|g| g.value == last_w2));
-        // Previously seen unsupported codepoints stay remembered across recycling.
         assert!(!fonts.ensure_for(Weight::Bold, 38, "🚀"));
     }
 
     #[test]
-    #[cfg(not(target_os = "emscripten"))]
+    #[cfg(all(not(target_os = "emscripten"), not(feature = "gizlet-os")))]
+    fn disk_cache_roundtrip_restores_exact_prepared_atlas() {
+        let dir = std::env::temp_dir().join(format!("rayui-font-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fonts = Fonts::new(["缓存测试字体"]);
+        let p1 = fonts.load_or_prepare_bucket_cpu(&dir, Weight::Regular, 28, &[]);
+        let p2 = fonts.load_or_prepare_bucket_cpu(&dir, Weight::Regular, 28, &[]);
+        assert_eq!(p1.packer, p2.packer);
+        assert_eq!(p1.glyphs.len(), p2.glyphs.len());
+        assert_eq!(p1.pixels_r8, p2.pixels_r8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "emscripten"), not(feature = "gizlet-os")))]
     fn runtime_fonts_require_a_valid_pair() {
         let dir = std::env::temp_dir().join(format!("rayui-font-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let regular = dir.join("GizletSans-Regular.ttf");
         let bold = dir.join("GizletSans-Bold.ttf");
@@ -1022,10 +1959,8 @@ mod tests {
 
         assert!(missing.is_none());
         assert!(truncated.is_none());
-        // Inter: (1984 - 0.375 × 2048) / 2478; Space Grotesk: (984 - 0.375 × 1000) / 1276.
         assert!((valid.face(Weight::Regular).midline - 0.4907).abs() < 1e-3);
         assert!((valid.face(Weight::Bold).midline - 0.4773).abs() < 1e-3);
-        // Inter: (1984 - 0.437 × 2048) / 2478.
         assert!((valid.face(Weight::Regular).phosphor_middle - 0.4395).abs() < 1e-3);
         assert!(std::ptr::eq(valid.face(Weight::Bold), valid.face(Weight::Display)));
     }
