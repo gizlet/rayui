@@ -57,6 +57,7 @@ pub mod icons;
 pub mod images;
 pub mod keyboard;
 pub mod layout;
+pub mod media;
 pub mod paint;
 pub mod platform;
 pub mod runtime;

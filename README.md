@@ -82,6 +82,49 @@ Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the c
 
 Programs that map buttons themselves, such as a launcher or a button test, can call [`Controls::read_raw`](src/platform/input.rs) instead of `read`. It returns the Gizlet buttons the controllers and the keyboard hold, through the mapping, and typed text, before auto-repeat. Buttons the system already handles for every app, such as Gizlet OS's volume keys on `/dev/input/gizlet-volume-keys`, come apart in `RawInput::system`, so they can be shown without acting on them twice.
 
+### Background audio
+
+An app that declares `background = ["audio"]` in its `gizlet.toml` can go home from Gizlet OS's FN menu and keep playing. The system shows what it plays in the FN menu and on the home screen's Now Playing page, and sends back the commands the player picks there. [`media::Session`](src/media.rs) reports what plays, and `poll` returns those commands; call it every frame, from `App::tick` in a rayui app, as the loop keeps running in the background.
+
+```rust
+use rayui::media::{Action, Command, Info, Item, Session, State};
+
+// Does nothing when not on Gizlet OS.
+let mut media = Session::new();
+media.set_actions(Action::PLAY | Action::PAUSE | Action::NEXT | Action::PREVIOUS | Action::SKIP_TO | Action::STOP);
+media.set_info(&Info {
+    title: "City Night Run Radio",
+    artist: Some("Lofi · 24 hours"),
+    art: Some(cover_path), // PNG or JPEG
+    duration: Some(0.0),   // live: no progress bar; None when unknown
+    ..Info::default()
+});
+// Optional: the list on the right of the Now Playing page.
+media.set_list("Stations", stations.iter().map(|s| Item::new(&s.name, Some(s.genre.as_str()))));
+media.set_current(Some(radio.index()));
+media.set_state(State::Playing, None);
+
+// Every frame:
+while let Some(command) = media.poll() {
+    match command {
+        Command::Play => radio.play(),
+        Command::Pause => radio.pause(),
+        Command::Next => radio.next_station(),
+        Command::Previous => radio.previous_station(),
+        Command::SkipTo(index) => radio.tune(index),
+        Command::Stop => radio.stop(),
+        Command::Seek(_) => {}
+    }
+    media.set_current(Some(radio.index()));
+    media.set_state(radio.state(), radio.position());
+}
+
+// A game: leave the music to the app playing in the background, keep the effects.
+let bgm_on = !rayui::media::other_audio_playing();
+```
+
+Gizlet runtime 1's raylib provides the session (`gizlet_app.h`). rayui looks its functions up when first used instead of linking them, so the same program runs with any raylib: on desktops, in browsers and on older runtimes `media::available()` is false, the session does nothing, `poll` returns `None`, `other_audio_playing()` false and `music_volume()` 1.0. raylib does the rest for the app: it gives up the screen in the background, applies the music volume to its own sound and music, and reopens the audio device when the output changes. `ffi::IsWindowFocused()` is false while the FN menu is open, and `ffi::IsWindowHidden()` is true in the background.
+
 ## How it works
 
 Each frame:
@@ -106,6 +149,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
 | [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units with an optional zoom, text fitting and wrapping, clipping, vector icons and Gizlet Sans's Phosphor icons |
+| [`media`](src/media.rs) | Media sessions for background audio on Gizlet OS: what plays, the system's commands, other apps' audio and the music volume |
 | [`platform`](src/platform/mod.rs) | Controls (Gizlet buttons from gizlet-device-input, the mouse), font atlases, interface sounds, the clock and battery |
 
 ## Running the gallery
