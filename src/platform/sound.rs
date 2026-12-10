@@ -70,6 +70,7 @@ pub fn samples(sfx: Sfx) -> Vec<i16> {
 #[derive(Default)]
 pub struct Player {
     worker: Option<AudioWorker>,
+    shut_down: bool,
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -210,6 +211,9 @@ fn audio_thread(
 impl Player {
     /// Plays `sfx` at `gain` (0–1); `now` is the time in seconds.
     pub fn play(&mut self, sfx: Sfx, gain: f32, _now: f64) {
+        if self.shut_down {
+            return;
+        }
         if self.worker.is_none() {
             self.worker = AudioWorker::spawn();
         }
@@ -225,9 +229,12 @@ impl Player {
     /// Shuts down the audio worker without blocking on an in-flight
     /// `InitAudioDevice()` call (e.g. right before exiting to launch a game).
     /// When the audio device is already open, closes it cleanly so the next
-    /// process can acquire the PCM device immediately.
+    /// process can acquire the PCM device immediately. Further [`Player::play`]
+    /// calls on this player are ignored so no second worker can race with an
+    /// in-flight teardown.
     pub fn shutdown_fast(&mut self) {
         use std::sync::atomic::Ordering;
+        self.shut_down = true;
         if let Some(mut w) = self.worker.take() {
             w.abort_init.store(true, Ordering::Release);
             let _ = w.tx.send(AudioCmd::Shutdown);

@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 static INTER_REGULAR: &[u8] = include_bytes!("../../fonts/Inter-Regular.ttf");
 #[cfg(not(feature = "gizlet-os"))]
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../fonts/Inter-SemiBold.ttf");
-#[cfg(not(feature = "gizlet-os"))]
+/// Kept on `gizlet-os` too (113 KiB) as a lightweight emergency fallback so
+/// text and measurements stay usable if `GIZLET_FONT_DIR` is unset or invalid,
+/// while stripping the other 4.64 MiB of unused bundled fonts.
 static SPACE_GROTESK_BOLD: &[u8] = include_bytes!("../../fonts/SpaceGrotesk-Bold.ttf");
 #[cfg(not(feature = "gizlet-os"))]
 static DROID_FALLBACK: &[u8] = include_bytes!("../../fonts/DroidSansFallbackFull.ttf");
@@ -386,8 +388,8 @@ fn rasterize_glyphs(system: Option<&RuntimeFonts>, weight: Weight, px: u32, code
             }
             #[cfg(feature = "gizlet-os")]
             {
-                let _ = (weight, px);
-                Vec::new()
+                let _ = weight;
+                glyphs(SPACE_GROTESK_BOLD, px as i32, codepoints)
             }
         }
     }
@@ -1555,7 +1557,7 @@ impl Fonts {
             h.write_u64(1);
             sys.face(key.0).fingerprint.hash_into(&mut h);
         } else {
-            h.write_u64(0);
+            h.write_u64(if cfg!(feature = "gizlet-os") { 2 } else { 0 });
         }
         h.write_u64(key.0.tag() as u64);
         h.write_u64(key.1 as u64);
