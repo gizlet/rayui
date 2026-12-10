@@ -81,20 +81,34 @@ enum AudioCmd {
 #[cfg(not(target_os = "emscripten"))]
 struct AudioWorker {
     tx: std::sync::mpsc::Sender<AudioCmd>,
+    abort_init: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    audio_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(not(target_os = "emscripten"))]
 impl AudioWorker {
     fn spawn() -> Option<AudioWorker> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
         let (tx, rx) = std::sync::mpsc::channel();
-        let handle = std::thread::Builder::new().name("rayui-audio".into()).spawn(move || audio_thread(rx)).ok()?;
-        Some(AudioWorker { tx, handle: Some(handle) })
+        let abort_init = Arc::new(AtomicBool::new(false));
+        let audio_open = Arc::new(AtomicBool::new(false));
+        let a = Arc::clone(&abort_init);
+        let o = Arc::clone(&audio_open);
+        let handle =
+            std::thread::Builder::new().name("rayui-audio".into()).spawn(move || audio_thread(rx, a, o)).ok()?;
+        Some(AudioWorker { tx, abort_init, audio_open, handle: Some(handle) })
     }
 }
 
 #[cfg(not(target_os = "emscripten"))]
-fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCmd>) {
+fn audio_thread(
+    rx: std::sync::mpsc::Receiver<AudioCmd>,
+    abort_init: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    audio_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
 
@@ -106,7 +120,7 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCmd>) {
     let retry = Duration::from_secs_f64(RETRY_SECONDS);
 
     let close = |sounds: &mut Vec<ffi::Sound>, owned: &mut bool| {
-        if sounds.is_empty() {
+        if sounds.is_empty() && !*owned {
             return;
         }
         unsafe {
@@ -119,9 +133,13 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCmd>) {
             }
         }
         *owned = false;
+        audio_open.store(false, Ordering::Release);
     };
 
     loop {
+        if abort_init.load(Ordering::Acquire) {
+            break;
+        }
         let cmd = if sounds.is_empty() {
             match rx.recv() {
                 Ok(cmd) => cmd,
@@ -140,12 +158,18 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCmd>) {
         match cmd {
             AudioCmd::Shutdown => break,
             AudioCmd::Play(sfx, gain) => {
+                if abort_init.load(Ordering::Acquire) {
+                    break;
+                }
                 if sounds.is_empty() {
                     if retry_at.is_some_and(|at| Instant::now() < at) {
                         continue;
                     }
                     let already_ready = unsafe { ffi::IsAudioDeviceReady() };
                     if !already_ready {
+                        if abort_init.load(Ordering::Acquire) {
+                            break;
+                        }
                         unsafe { ffi::InitAudioDevice() };
                     }
                     if !unsafe { ffi::IsAudioDeviceReady() } {
@@ -153,6 +177,10 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCmd>) {
                         continue;
                     }
                     owned_device = !already_ready;
+                    if abort_init.load(Ordering::Acquire) {
+                        close(&mut sounds, &mut owned_device);
+                        break;
+                    }
                     retry_at = None;
                     for data in &cached {
                         let wave = ffi::Wave {
@@ -164,6 +192,7 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCmd>) {
                         };
                         sounds.push(unsafe { ffi::LoadSoundFromWave(wave) });
                     }
+                    audio_open.store(true, Ordering::Release);
                 }
                 let i = Sfx::ALL.iter().position(|&s| s == sfx).unwrap_or(0);
                 let sound = sounds[i];
@@ -192,12 +221,31 @@ impl Player {
     /// Closes the device once it has been quiet for a while (handled by the
     /// background audio thread on native platforms).
     pub fn tick(&mut self, _now: f64) {}
+
+    /// Shuts down the audio worker without blocking on an in-flight
+    /// `InitAudioDevice()` call (e.g. right before exiting to launch a game).
+    /// When the audio device is already open, closes it cleanly so the next
+    /// process can acquire the PCM device immediately.
+    pub fn shutdown_fast(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(mut w) = self.worker.take() {
+            w.abort_init.store(true, Ordering::Release);
+            let _ = w.tx.send(AudioCmd::Shutdown);
+            if w.audio_open.load(Ordering::Acquire) {
+                if let Some(handle) = w.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "emscripten"))]
 impl Drop for Player {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
         if let Some(mut w) = self.worker.take() {
+            w.abort_init.store(true, Ordering::Release);
             let _ = w.tx.send(AudioCmd::Shutdown);
             if let Some(handle) = w.handle.take() {
                 let _ = handle.join();
@@ -238,6 +286,11 @@ impl Player {
         if !self.sounds.is_empty() && now - self.last_play >= IDLE_SECONDS {
             self.close();
         }
+    }
+
+    /// Closes the audio device immediately.
+    pub fn shutdown_fast(&mut self) {
+        self.close();
     }
 
     fn open(&mut self, now: f64) -> bool {

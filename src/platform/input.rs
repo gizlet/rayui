@@ -537,15 +537,15 @@ impl Controls {
 
     #[cfg(not(target_os = "emscripten"))]
     fn read_frame(&mut self, time: f64, text_mode: bool, text: &mut Vec<TextInput>) -> Frame {
-        let down = device::raylib::keys();
-        self.gate.update(text_mode, down);
-        let gate = &self.gate;
-        let pressed = |name: &str| {
-            let Some(k) = device::key_index(name) else { return false };
-            let key = device::raylib::raylib_key(k) as i32;
-            gate.allows(k) && unsafe { ffi::IsKeyPressed(key) || ffi::IsKeyPressedRepeat(key) }
-        };
         if text_mode {
+            let down = device::raylib::keys();
+            self.gate.update(true, down);
+            let gate = &self.gate;
+            let pressed = |name: &str| {
+                let Some(k) = device::key_index(name) else { return false };
+                let key = device::raylib::raylib_key(k) as i32;
+                gate.allows(k) && unsafe { ffi::IsKeyPressed(key) || ffi::IsKeyPressedRepeat(key) }
+            };
             loop {
                 let c = unsafe { ffi::GetCharPressed() };
                 if c == 0 {
@@ -564,12 +564,18 @@ impl Controls {
             if pressed("Escape") {
                 text.push(TextInput::Cancel);
             }
-        } else {
-            // Drain typed characters so they don't arrive when a text field opens later.
-            while unsafe { ffi::GetCharPressed() } != 0 {}
+            let blocked = self.gate.blocked;
+            return self.input.read_filtered(time, true, |keys| *keys &= !blocked);
         }
-        let blocked = self.gate.blocked;
-        self.input.read_filtered(time, text_mode, |keys| *keys &= !blocked)
+        // Drain typed characters so they don't arrive when a text field opens later.
+        while unsafe { ffi::GetCharPressed() } != 0 {}
+        // Single-pass keyboard scan: update the release gate directly from the
+        // unfiltered key bitmask read inside `read_filtered`.
+        let gate = &mut self.gate;
+        self.input.read_filtered(time, false, |keys| {
+            gate.update(false, *keys);
+            *keys &= !gate.blocked;
+        })
     }
 
     #[cfg(target_os = "emscripten")]

@@ -294,7 +294,8 @@ pub fn star_badge(p: &Painter, cx: f32, cy: f32, r: f32) {
     let black = Color { r: 0, g: 0, b: 0, a: 255 };
     p.circle(cx, cy + r * 0.14, r * 1.12, alpha(black, 0.22));
     p.circle(cx, cy, r + 1.0, alpha(black, 0.35));
-    p.circle_gradient(cx, cy, r, crate::theme::rgb(0xffd45c), crate::theme::rgb(0xffa21f));
+    p.circle(cx, cy, r, crate::theme::rgb(0xffa928));
+    p.circle(cx, cy - r * 0.12, r * 0.78, alpha(crate::theme::rgb(0xffe074), 0.72));
     star(p, cx, cy + r * 0.04, r * 0.68, white);
 }
 
