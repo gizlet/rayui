@@ -35,8 +35,10 @@ impl Sfx {
 }
 
 pub const RATE: u32 = 44_100;
-/// Seconds without a sound before the device is closed.
-const IDLE_SECONDS: f64 = 8.0;
+/// Seconds without a sound before the device is closed. Kept short enough that
+/// handheld codecs power down within a second of the last UI click, while long
+/// enough to outlast rapid button presses without reopening ALSA.
+const IDLE_SECONDS: f64 = 0.6;
 /// Seconds before opening a device that failed to open is tried again.
 const RETRY_SECONDS: f64 = 30.0;
 
@@ -358,6 +360,10 @@ mod tests {
             let s = samples(sfx);
             let seconds = s.len() as f32 / RATE as f32;
             assert!((0.02..0.15).contains(&seconds), "{sfx:?} lasts {seconds} s");
+            assert!(
+                f64::from(seconds) + 0.25 < IDLE_SECONDS && IDLE_SECONDS < 1.0,
+                "idle timeout {IDLE_SECONDS} s should finish {sfx:?} ({seconds} s) yet power down within 1 s"
+            );
             assert!(s.iter().any(|&v| v.unsigned_abs() > 2000), "{sfx:?} is audible");
             assert!(
                 s.first().unwrap().unsigned_abs() < 200 && s.last().unwrap().unsigned_abs() < 200,
