@@ -504,7 +504,6 @@ impl Controls {
         input
     }
 
-    #[cfg(not(target_os = "emscripten"))]
     fn read_frame(&mut self, time: f64, text: &mut Vec<TextInput>) -> Frame {
         let frame = self.input.read(time);
         collect_text(
@@ -518,11 +517,6 @@ impl Controls {
             text,
         );
         frame
-    }
-
-    #[cfg(target_os = "emscripten")]
-    fn read_frame(&mut self, time: f64, _text: &mut Vec<TextInput>) -> Frame {
-        self.input.read(time)
     }
 
     fn read_mouse(&mut self, scale: f32, out: &mut Vec<Pointer>) {
@@ -551,8 +545,7 @@ impl Controls {
 }
 
 /// Collects typed text when the keyboard is a pure text keyboard (`!keyboard_is_gamepad`),
-/// and drains `next_char` otherwise so desktop typing never duplicates virtual-gamepad buttons.
-#[cfg(any(test, not(target_os = "emscripten")))]
+/// and drains `next_char` otherwise so desktop or browser typing never duplicates virtual-gamepad buttons.
 fn collect_text(
     keyboard_is_gamepad: bool,
     mut next_char: impl FnMut() -> i32,
