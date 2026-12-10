@@ -8,7 +8,7 @@
 //! everything larger: the short side then holds `720 / zoom` units and the
 //! long side at least `960 / zoom`.
 
-use crate::platform::fonts::{Fonts, Weight};
+use crate::platform::fonts::{bucket_px, Fonts, Weight};
 use crate::theme::{alpha, ColorScheme, Theme};
 use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
 use std::collections::{HashMap, HashSet};
@@ -316,7 +316,7 @@ pub struct Painter {
     targets_used: HashSet<(u64, u64)>,
     targets_prepared: HashSet<(u64, u64)>,
     targets_owners: HashSet<u64>,
-    widths: HashMap<(u32, Weight), HashMap<String, f32>>,
+    widths: HashMap<(u32, Weight, u32), HashMap<String, f32>>,
     widths_count: usize,
     cstr: Vec<u8>,
     shapes: std::cell::RefCell<Option<ShapeAtlas>>,
@@ -392,8 +392,8 @@ impl Painter {
             || (w - self.w).abs() > 0.5
             || (h - self.h).abs() > 0.5;
         if (scale - self.scale).abs() > 1e-4 || (dpi - self.dpi).abs() > 1e-4 {
-            // Glyphs are rasterized for one pixel size; a new scale needs new atlases.
-            self.fonts.clear();
+            // Widths depend on logical scale and bucket selection; bucketed font
+            // atlases are keyed by physical pixels and stay valid across resizes.
             self.clear_widths();
         }
         self.scale = scale;
@@ -403,12 +403,21 @@ impl Painter {
         changed
     }
 
-    /// Call before each frame: rebuilds font atlases that lack characters seen since.
+    /// Call before each frame: incrementally uploads newly seen glyphs into
+    /// their pixel buckets and resets per-frame prepared off-screen target state.
     pub fn begin_frame(&mut self) {
         self.targets_prepared.clear();
-        if self.fonts.rebuild_if_needed() {
-            self.clear_widths();
+        self.fonts.rebuild_if_needed();
+    }
+
+    /// Queues the glyphs of `text` for the `(weight, size)` pixel bucket so the
+    /// next [`Painter::begin_frame`] uploads them ahead of `BeginDrawing()`.
+    pub fn prewarm_text(&mut self, text: &str, size: f32, weight: Weight) {
+        if text.is_empty() {
+            return;
         }
+        let px = (size * self.scale * self.dpi).round().max(1.0) as u32;
+        self.fonts.ensure_for(weight, px, text);
     }
 
     /// Converts window points to logical units.
@@ -1019,7 +1028,7 @@ impl Painter {
     }
 
     fn face(&mut self, size: f32, weight: Weight) -> ffi::Font {
-        let px = (size * self.scale * self.dpi).round() as u32;
+        let px = (size * self.scale * self.dpi).round().max(1.0) as u32;
         self.fonts.face(weight, px)
     }
 
@@ -1038,22 +1047,23 @@ impl Painter {
         if text.is_empty() {
             return 0.0;
         }
-        let bucket = (size.to_bits(), weight);
+        let px = (size * self.scale * self.dpi).round().max(1.0) as u32;
+        let bucket = (size.to_bits(), weight, bucket_px(px));
         if let Some(w) = self.widths.get(&bucket).and_then(|m| m.get(text)) {
             return *w;
         }
-        if self.fonts.ensure(text) {
-            // New glyphs: the atlas, and every width measured with it, will be rebuilt.
-            self.clear_widths();
-        }
+        self.fonts.ensure_for(weight, px, text);
         let font = self.face(size, weight);
+        let still_pending = self.fonts.has_pending_for(weight, px, text);
         let ptr = self.fill_cstr(text);
         let w = unsafe { ffi::MeasureTextEx(font, ptr, size * self.scale, 0.0).x / self.scale };
-        if self.widths_count > 8192 {
-            self.clear_widths();
+        if !still_pending {
+            if self.widths_count > 8192 {
+                self.clear_widths();
+            }
+            self.widths.entry(bucket).or_default().insert(text.to_string(), w);
+            self.widths_count += 1;
         }
-        self.widths.entry(bucket).or_default().insert(text.to_string(), w);
-        self.widths_count += 1;
         w
     }
 
@@ -1064,9 +1074,8 @@ impl Painter {
             return 0.0;
         }
         let (x, y) = (x + self.origin.0, y + self.origin.1);
-        if self.fonts.ensure(text) {
-            self.clear_widths();
-        }
+        let px = (size * self.scale * self.dpi).round().max(1.0) as u32;
+        self.fonts.ensure_for(weight, px, text);
         let font = self.face(size, weight);
         let ptr = self.fill_cstr(text);
         let s = self.scale;
@@ -1142,7 +1151,7 @@ impl Painter {
     /// picture for `key` already matches `(w, h)` and content signature `sig`.
     /// Call before `BeginDrawing()` on tile-based GPUs to avoid mid-frame FBO splits.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_target_cached(
+    pub fn paint_target_cached(
         &mut self,
         key: (u64, u64),
         w: u32,
@@ -1152,6 +1161,7 @@ impl Painter {
         px: f32,
         draw: impl FnOnce(&mut Painter),
     ) -> ffi::Texture2D {
+        let (w, h) = (w.max(1), h.max(1));
         self.targets_used.insert(key);
         if let Some(s) = sig {
             if let Some(t) = self.targets.get(&key) {
@@ -1193,16 +1203,16 @@ impl Painter {
         tex
     }
 
-    /// Marks `key` as already validated and painted for the current frame by
-    /// `Runtime::prepare_targets`.
-    pub(crate) fn mark_target_prepared(&mut self, key: (u64, u64)) {
+    /// Marks `key` as already validated and painted for the current frame, to
+    /// be retrieved inside `BeginDrawing()` via [`Painter::take_prepared_target`].
+    pub fn mark_target_prepared(&mut self, key: (u64, u64)) {
         self.targets_prepared.insert(key);
     }
 
     /// Consumes a picture prepared for `key` earlier in the current frame.
-    /// Returns `None` if `prepare_targets` did not run for this frame so
-    /// direct callers of `Runtime::draw` still validate and repaint on demand.
-    pub(crate) fn take_prepared_target(&mut self, key: (u64, u64)) -> Option<ffi::Texture2D> {
+    /// Returns `None` if no target was prepared for `key` this frame, letting
+    /// callers lazily paint on demand.
+    pub fn take_prepared_target(&mut self, key: (u64, u64)) -> Option<ffi::Texture2D> {
         if self.targets_prepared.remove(&key) {
             self.targets.get(&key).map(|t| t.rt.texture)
         } else {
@@ -1210,9 +1220,9 @@ impl Painter {
         }
     }
 
-    /// Marks `owner` as active this frame so its cached pictures survive turns
-    /// until the owner leaves the tree.
-    pub(crate) fn keep_target_owner(&mut self, owner: u64) {
+    /// Marks `owner` as active this frame so its cached off-screen pictures
+    /// survive turns across [`Painter::end_targets`] (up to 16 per owner).
+    pub fn keep_target_owner(&mut self, owner: u64) {
         self.targets_owners.insert(owner);
     }
 
@@ -1263,15 +1273,17 @@ impl Painter {
     }
 
     /// Draws a batch of premultiplied turned pictures under one blend-mode switch.
-    pub(crate) fn turned_batch(&self, draw: impl FnOnce(&Painter)) {
+    /// Pair with [`Painter::turned_quads`] inside `draw`.
+    pub fn turned_batch(&self, draw: impl FnOnce(&Painter)) {
         unsafe { ffi::BeginBlendMode(ffi::BlendMode::BLEND_ALPHA_PREMULTIPLY as i32) };
         draw(self);
         unsafe { ffi::EndBlendMode() };
     }
 
-    /// Emits a turned picture assuming `BLEND_ALPHA_PREMULTIPLY` is already active.
+    /// Emits a turned premultiplied picture assuming `BLEND_ALPHA_PREMULTIPLY`
+    /// is already active (such as inside [`Painter::turned_batch`]).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn turned_quads(
+    pub fn turned_quads(
         &self,
         tex: ffi::Texture2D,
         cx: f32,
