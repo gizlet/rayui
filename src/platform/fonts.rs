@@ -376,11 +376,14 @@ fn upload_rgba_texture(pixels: &mut [[u8; 4]], width: u32, height: u32) -> ffi::
 /// `Rectangle` buffers are owned by Rust.
 struct ShelfAtlas {
     px: u32,
+    max_dim: u32,
     packer: ShelfPacker,
     texture: ffi::Texture2D,
-    /// Every codepoint already attempted for this bucket (including those
-    /// missing from the font so we never re-query them).
+    /// Every codepoint currently backed by this atlas (plus unsupported ones
+    /// so we never re-query missing glyphs).
     seen: HashSet<i32>,
+    /// Codepoints absent from the active font face; preserved across recycles.
+    unsupported: HashSet<i32>,
     pending: Vec<i32>,
     pending_set: HashSet<i32>,
     glyphs: Vec<GlyphInfo>,
@@ -389,9 +392,10 @@ struct ShelfAtlas {
 
 impl ShelfAtlas {
     /// Builds a fresh atlas containing `initial_glyphs`, starting at `start_dim`
-    /// and doubling up to `MAX_ATLAS_SIZE` if needed before uploading once.
-    fn build(px: u32, mut initial_glyphs: Vec<GlyphInfo>, attempted: &[i32], start_dim: u32) -> Self {
-        let mut dim = start_dim.clamp(64, MAX_ATLAS_SIZE);
+    /// and doubling up to `max_dim` if needed before uploading once.
+    fn build(px: u32, mut initial_glyphs: Vec<GlyphInfo>, attempted: &[i32], start_dim: u32, max_dim: u32) -> Self {
+        let max_dim = max_dim.clamp(64, MAX_ATLAS_SIZE);
+        let mut dim = start_dim.clamp(64, max_dim);
         let (packer, positions) = loop {
             let mut packer = ShelfPacker::new(dim, dim, PADDING as u32);
             let mut positions = Vec::with_capacity(initial_glyphs.len());
@@ -401,7 +405,7 @@ impl ShelfAtlas {
                 let gh = g.image.height.max(0) as u32;
                 if let Some(pos) = packer.alloc(gw, gh) {
                     positions.push(Some(pos));
-                } else if dim < MAX_ATLAS_SIZE {
+                } else if dim < max_dim {
                     fits = false;
                     break;
                 } else {
@@ -411,12 +415,16 @@ impl ShelfAtlas {
             if fits {
                 break (packer, positions);
             }
-            dim = (dim * 2).min(MAX_ATLAS_SIZE);
+            dim = (dim * 2).min(max_dim);
         };
+
+        let found: HashSet<i32> = initial_glyphs.iter().map(|g| g.value).collect();
+        let unsupported: HashSet<i32> = attempted.iter().copied().filter(|cp| !found.contains(cp)).collect();
 
         let mut pixels = vec![[255u8, 255, 255, 0]; (dim as usize) * (dim as usize)];
         let mut glyphs = Vec::with_capacity(initial_glyphs.len());
         let mut recs = Vec::with_capacity(initial_glyphs.len());
+        let mut seen: HashSet<i32> = unsupported.clone();
         for (mut g, pos) in initial_glyphs.drain(..).zip(positions) {
             if let Some((x, y)) = pos {
                 let gw = g.image.width.max(0) as u32;
@@ -426,29 +434,49 @@ impl ShelfAtlas {
                 }
                 recs.push(Rectangle { x: x as f32, y: y as f32, width: gw as f32, height: gh as f32 });
                 free_glyph_image(&mut g);
+                seen.insert(g.value);
                 glyphs.push(g);
             } else {
                 free_glyph_image(&mut g);
             }
         }
         let texture = upload_rgba_texture(&mut pixels, dim, dim);
-        let seen: HashSet<i32> = attempted.iter().copied().collect();
-        Self { px, packer, texture, seen, pending: Vec::new(), pending_set: HashSet::new(), glyphs, recs }
+        Self {
+            px,
+            max_dim,
+            packer,
+            texture,
+            seen,
+            unsupported,
+            pending: Vec::new(),
+            pending_set: HashSet::new(),
+            glyphs,
+            recs,
+        }
     }
 
     /// Appends `new_glyphs` incrementally via `UpdateTextureRec`, doubling only
-    /// this bucket if its shelf runs out of space. Returns true when any glyph
+    /// this bucket if its shelf runs out of space, or recycling it with
+    /// `base_cps` + this batch once at `max_dim`. Returns true when any glyph
     /// was packed or the texture was rebuilt.
     fn append_incremental(
         &mut self,
         mut new_glyphs: Vec<GlyphInfo>,
         attempted: &[i32],
+        base_cps: &[i32],
         rasterize_all: impl FnOnce(&[i32]) -> Vec<GlyphInfo>,
     ) -> bool {
-        self.seen.extend(attempted.iter().copied());
+        let found: HashSet<i32> = new_glyphs.iter().map(|g| g.value).collect();
+        for &cp in attempted {
+            if !found.contains(&cp) {
+                self.unsupported.insert(cp);
+                self.seen.insert(cp);
+            }
+        }
         if new_glyphs.is_empty() {
             return false;
         }
+        let batch_cps: Vec<i32> = new_glyphs.iter().map(|g| g.value).collect();
         let mut scratch = Vec::new();
         let mut added = false;
         let mut overflow_at: Option<usize> = None;
@@ -466,6 +494,7 @@ impl ShelfAtlas {
                 unsafe { ffi::UpdateTextureRec(self.texture, rec, scratch.as_ptr().cast()) };
             }
             free_glyph_image(g);
+            self.seen.insert(g.value);
             self.glyphs.push(*g);
             self.recs.push(rec);
             added = true;
@@ -476,23 +505,42 @@ impl ShelfAtlas {
             for g in &mut new_glyphs[start..] {
                 free_glyph_image(g);
             }
-            if self.packer.width < MAX_ATLAS_SIZE {
+            let pending = std::mem::take(&mut self.pending);
+            let pending_set = std::mem::take(&mut self.pending_set);
+            if self.packer.width < self.max_dim {
                 let mut all_cps: Vec<i32> = Vec::with_capacity(self.glyphs.len() + remaining_cps.len());
                 all_cps.extend(self.glyphs.iter().map(|g| g.value));
                 all_cps.extend(remaining_cps);
                 let rebuilt_glyphs = rasterize_all(&all_cps);
-                let next_dim = (self.packer.width * 2).min(MAX_ATLAS_SIZE);
-                let seen = std::mem::take(&mut self.seen);
-                let pending = std::mem::take(&mut self.pending);
-                let pending_set = std::mem::take(&mut self.pending_set);
-                let mut grown = Self::build(self.px, rebuilt_glyphs, &[], next_dim);
-                grown.seen = seen;
+                let next_dim = (self.packer.width * 2).min(self.max_dim);
+                let unsupported = std::mem::take(&mut self.unsupported);
+                let mut grown = Self::build(self.px, rebuilt_glyphs, &all_cps, next_dim, self.max_dim);
+                grown.unsupported.extend(unsupported.iter().copied());
+                grown.seen.extend(unsupported);
                 grown.pending = pending;
                 grown.pending_set = pending_set;
                 // Replacing `*self` drops the previous `ShelfAtlas` and unloads its old texture.
                 *self = grown;
-                return true;
+            } else {
+                // Already at `max_dim`: recycle this bucket with base glyphs +
+                // the current batch so newer screens never get stuck on `?`.
+                let mut reset_cps: Vec<i32> = Vec::with_capacity(base_cps.len() + batch_cps.len());
+                let mut dedup = HashSet::with_capacity(base_cps.len() + batch_cps.len());
+                for &cp in base_cps.iter().chain(batch_cps.iter()) {
+                    if dedup.insert(cp) {
+                        reset_cps.push(cp);
+                    }
+                }
+                let rebuilt_glyphs = rasterize_all(&reset_cps);
+                let unsupported = std::mem::take(&mut self.unsupported);
+                let mut recycled = Self::build(self.px, rebuilt_glyphs, &reset_cps, self.max_dim, self.max_dim);
+                recycled.unsupported.extend(unsupported.iter().copied());
+                recycled.seen.extend(unsupported);
+                recycled.pending = pending;
+                recycled.pending_set = pending_set;
+                *self = recycled;
             }
+            return true;
         }
         added
     }
@@ -528,6 +576,7 @@ pub struct Fonts {
     pending_unbuilt_set: HashMap<(Weight, u32), HashSet<i32>>,
     generation: u64,
     initial_atlas_size: u32,
+    max_atlas_size: u32,
 }
 
 impl Fonts {
@@ -546,6 +595,7 @@ impl Fonts {
             pending_unbuilt_set: HashMap::new(),
             generation: 0,
             initial_atlas_size: INITIAL_ATLAS_SIZE,
+            max_atlas_size: MAX_ATLAS_SIZE,
         };
         for s in seed {
             fonts.ensure(s);
@@ -726,7 +776,7 @@ impl Fonts {
     fn build_bucket(&mut self, key: (Weight, u32), extra: &[i32]) {
         let cps = self.initial_codepoints_for(key.1, extra);
         let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
-        let atlas = ShelfAtlas::build(key.1, initial, &cps, self.initial_atlas_size);
+        let atlas = ShelfAtlas::build(key.1, initial, &cps, self.initial_atlas_size, self.max_atlas_size);
         self.faces.insert(key, atlas);
     }
 
@@ -754,6 +804,7 @@ impl Fonts {
             }
         }
 
+        let base_recycle: Vec<i32> = self.base_codepoints.iter().chain(&self.phosphor_seed).copied().collect();
         let system = self.system.as_ref();
         for (&(weight, bucket), atlas) in self.faces.iter_mut() {
             if atlas.pending.is_empty() {
@@ -762,7 +813,9 @@ impl Fonts {
             let pending = std::mem::take(&mut atlas.pending);
             atlas.pending_set.clear();
             let new_glyphs = rasterize_glyphs(system, weight, bucket, &pending);
-            if atlas.append_incremental(new_glyphs, &pending, |all| rasterize_glyphs(system, weight, bucket, all)) {
+            if atlas.append_incremental(new_glyphs, &pending, &base_recycle, |all| {
+                rasterize_glyphs(system, weight, bucket, all)
+            }) {
                 changed = true;
             }
         }
@@ -920,6 +973,36 @@ mod tests {
         fonts.rebuild_if_needed();
         assert!(!fonts.ensure_for(Weight::Bold, 38, "🚀"));
         assert!(!fonts.has_pending());
+    }
+
+    #[test]
+    fn max_capacity_bucket_recycles_for_new_glyphs_while_keeping_unsupported_seen() {
+        let mut fonts = Fonts::new(std::iter::empty());
+        // Cap the bucket at 512×512 so adding a second large CJK wave hits max capacity.
+        fonts.initial_atlas_size = 512;
+        fonts.max_atlas_size = 512;
+        let _ = fonts.face(Weight::Bold, 38);
+
+        assert!(fonts.ensure_for(Weight::Bold, 38, "🚀"));
+        fonts.rebuild_if_needed();
+
+        let wave1: String = (0x4E00u32..0x4E80u32).filter_map(char::from_u32).collect();
+        fonts.ensure_for(Weight::Bold, 38, &wave1);
+        fonts.rebuild_if_needed();
+
+        let wave2: String = (0x4F00u32..0x4F80u32).filter_map(char::from_u32).collect();
+        fonts.ensure_for(Weight::Bold, 38, &wave2);
+        assert!(fonts.rebuild_if_needed());
+
+        let big = &fonts.faces[&(Weight::Bold, 38)];
+        assert_eq!(big.packer.width, 512);
+        // Wave2's glyphs are packed in the recycled atlas (not silently dropped).
+        let first_w2 = wave2.chars().next().unwrap() as i32;
+        let last_w2 = wave2.chars().last().unwrap() as i32;
+        assert!(big.glyphs.iter().any(|g| g.value == first_w2));
+        assert!(big.glyphs.iter().any(|g| g.value == last_w2));
+        // Previously seen unsupported codepoints stay remembered across recycling.
+        assert!(!fonts.ensure_for(Weight::Bold, 38, "🚀"));
     }
 
     #[test]
