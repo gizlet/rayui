@@ -312,6 +312,18 @@ pub fn run<A: App>(app: A) {
     // In a browser the page sizes the canvas (see `web::fit_canvas`), not the window.
     if !KMS && !cfg!(target_os = "emscripten") {
         flags |= F::FLAG_WINDOW_RESIZABLE as u32 | F::FLAG_WINDOW_HIGHDPI as u32;
+        let hidden = ["RAYUI_HIDDEN", "GIZLET_HIDDEN"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"));
+        if hidden {
+            flags |= F::FLAG_WINDOW_HIDDEN as u32;
+            #[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
+            unsafe {
+                extern "C" {
+                    fn glfwInitHint(hint: std::ffi::c_int, value: std::ffi::c_int);
+                }
+                // GLFW_COCOA_MENUBAR off: GLFW leaves the activation policy alone.
+                glfwInitHint(0x0005_1002, 0);
+            }
+        }
     }
     let title = std::ffi::CString::new(app.title().replace('\0', "")).unwrap_or_default();
     unsafe {
@@ -418,6 +430,7 @@ impl<A: App> Runner<A> {
         self.last = now;
         self.painter.zoom = self.app.zoom();
         let resized = self.painter.resize();
+        let had_pending_fonts = self.painter.fonts.has_pending();
         self.painter.begin_frame();
         let theme = self.app.theme();
         let themed = theme != self.painter.theme;
@@ -473,6 +486,19 @@ impl<A: App> Runner<A> {
         } else {
             l
         };
+        // Incrementally upload any glyphs newly discovered during layout ahead
+        // of prepare_targets() and BeginDrawing(), re-running layout once so
+        // first-frame text measurements use exact glyph widths.
+        let fonts_updated = self.painter.fonts.rebuild_if_needed();
+        let l = if fonts_updated {
+            drop(l);
+            let rt = &self.rt;
+            let offset = |id| rt.offset(id);
+            let mut lcx = LayoutCx { theme: &theme, measure: &mut self.painter, offset: &offset };
+            layout(&el, screen, &mut lcx)
+        } else {
+            l
+        };
         self.rt.validate_focus(&l, now);
         let moving = self.rt.step(&l, &theme, now, dt);
         self.text_mode = self.rt.text_mode(&l);
@@ -488,7 +514,16 @@ impl<A: App> Runner<A> {
             self.quit = true;
         }
 
-        let busy = !input.is_empty() || changed || ticked || moving || themed || resized || pictures || shot.is_some();
+        let busy = !input.is_empty()
+            || changed
+            || had_pending_fonts
+            || fonts_updated
+            || ticked
+            || moving
+            || themed
+            || resized
+            || pictures
+            || shot.is_some();
         if busy || self.script.as_ref().is_some_and(Script::running) {
             self.active_at = now;
         }
