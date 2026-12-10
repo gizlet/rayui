@@ -209,7 +209,7 @@ pub struct Session {
 struct Sent {
     actions: Option<c_uint>,
     current: Option<c_int>,
-    state: Option<(c_int, f64)>,
+    state: Option<c_int>,
 }
 
 impl Default for Session {
@@ -295,6 +295,12 @@ impl Session {
 
     /// Whether it plays, and the position in seconds when known. The first
     /// call starts the session.
+    ///
+    /// While it plays, the system moves the progress bar on from the last
+    /// position reported, so report the position when playback starts,
+    /// pauses, seeks or skips, not every frame. A position is always passed
+    /// on, even one equal to the last, as it says where playback is now; only
+    /// an unchanged state without a position is not reported again.
     pub fn set_state(&mut self, state: State, position: Option<f64>) {
         let Some(api) = self.api else { return };
         let state = match state {
@@ -302,13 +308,13 @@ impl Session {
             State::Playing => 1,
             State::Paused => 2,
         };
-        let now = (state, seconds(position));
-        if self.sent.state == Some(now) {
+        let position = seconds(position);
+        if position < 0.0 && self.sent.state == Some(state) {
             return;
         }
         // SAFETY: as above.
-        unsafe { (api.set_state)(now.0, now.1) };
-        self.sent.state = Some(now);
+        unsafe { (api.set_state)(state, position) };
+        self.sent.state = Some(state);
         self.live = true;
     }
 
@@ -813,6 +819,32 @@ mod tests {
         ended.end();
         drop(ended);
         assert_eq!(take_calls(), [Call::State(1, -1.0), Call::End]);
+    }
+
+    #[test]
+    fn a_repeated_position_is_reported_again() {
+        // Playing from 30 s, then seeking back to 30 s: the system has moved
+        // the progress on since the first report and must hear the second.
+        let mut media = Session::with_api(Some(&FAKE));
+        media.set_state(State::Playing, Some(30.0));
+        media.set_state(State::Playing, Some(30.0));
+        media.set_state(State::Playing, None);
+        media.set_state(State::Paused, None);
+        media.set_state(State::Paused, None);
+        media.set_state(State::Paused, Some(45.0));
+        media.set_state(State::Paused, Some(45.0));
+        assert_eq!(
+            take_calls(),
+            [
+                Call::State(1, 30.0),
+                Call::State(1, 30.0),
+                Call::State(2, -1.0),
+                Call::State(2, 45.0),
+                Call::State(2, 45.0),
+            ]
+        );
+        drop(media);
+        assert_eq!(take_calls(), [Call::End]);
     }
 
     #[test]
