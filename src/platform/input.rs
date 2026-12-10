@@ -238,8 +238,8 @@ pub struct RawInput {
     /// handheld's own devices on Gizlet OS, otherwise every gamepad. In a
     /// browser, everything the player read.
     pub pad: RawPad,
-    /// The Gizlet buttons the keyboard holds, through the mapping. In text
-    /// mode only the arrows count; the other keys type into `text`.
+    /// The Gizlet buttons the keyboard holds, through the mapping (empty
+    /// when a controller is connected).
     pub keys: RawPad,
     /// Buttons the system already handles for every app, such as Gizlet OS's
     /// volume keys: to show, not to act on.
@@ -334,32 +334,6 @@ fn held_of(pad: &RawPad, stick: f32, out: &mut Vec<Held>) {
     }
 }
 
-/// Keys held when text mode starts or ends must be released before they act
-/// again: Escape that closes the on-screen keyboard must not also act, and
-/// Enter that submits must not press the field under it. Keys are bits, one
-/// for each of device-input's `KEYS`.
-#[derive(Default)]
-struct KeyGate {
-    text_mode: bool,
-    blocked: u128,
-}
-
-impl KeyGate {
-    /// Call once a frame with the keys down now.
-    fn update(&mut self, text_mode: bool, down: u128) {
-        if text_mode != self.text_mode {
-            self.text_mode = text_mode;
-            self.blocked = down;
-        } else {
-            self.blocked &= down;
-        }
-    }
-
-    fn allows(&self, key: usize) -> bool {
-        self.blocked >> key & 1 == 0
-    }
-}
-
 /// Turns held controls into actions: one on press, then repeats for directions.
 #[derive(Default)]
 struct Repeater {
@@ -418,7 +392,6 @@ pub struct Controls {
     unswapped: InputConfig,
     input: device::Input,
     repeater: Repeater,
-    gate: KeyGate,
     /// Buttons pressed since the previous read.
     presses: RawPad,
     controllers: Vec<String>,
@@ -463,7 +436,6 @@ impl Controls {
             unswapped: config.clone(),
             input: device::Input::new(config),
             repeater: Repeater::default(),
-            gate: KeyGate::default(),
             presses: RawPad::default(),
             controllers: Vec::new(),
             mouse: None,
@@ -481,11 +453,10 @@ impl Controls {
         self.controllers.clone()
     }
 
-    /// Reads this frame's controls. While `text_mode` is on, the keyboard types
-    /// instead of pressing buttons, except for the arrow keys. `scale` converts
-    /// window points to logical units.
-    pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, scale: f32) -> Input {
-        let raw = self.read_raw(time, text_mode);
+    /// Reads this frame's controls. `scale` converts window points to logical
+    /// units.
+    pub fn read(&mut self, dt: f32, time: f64, scale: f32) -> Input {
+        let raw = self.read_raw(time);
         let stick = STICK.max(self.input.config.deadzone[0]);
         let mut input = Input { text: raw.text.clone(), ..Input::default() };
         let mut down = Vec::new();
@@ -512,14 +483,12 @@ impl Controls {
     }
 
     /// Reads this frame's Gizlet buttons, sticks and typing without turning
-    /// them into actions. While `text_mode` is on, the keyboard types instead
-    /// of pressing buttons, except for the arrow keys. Keys held when
-    /// `text_mode` changes count again only once released. `time` is in
-    /// seconds, for rescanning the handheld's devices.
-    pub fn read_raw(&mut self, time: f64, text_mode: bool) -> RawInput {
+    /// them into actions. `time` is in seconds, for rescanning the handheld's
+    /// devices.
+    pub fn read_raw(&mut self, time: f64) -> RawInput {
         self.sync_swap();
         let mut input = RawInput::default();
-        let frame = self.read_frame(time, text_mode, &mut input.text);
+        let frame = self.read_frame(time, &mut input.text);
         input.pad = RawPad::of_mapped(&frame.pads);
         input.pad.set_extras(&frame.extras.held);
         if frame.guide {
@@ -536,60 +505,24 @@ impl Controls {
     }
 
     #[cfg(not(target_os = "emscripten"))]
-    fn read_frame(&mut self, time: f64, text_mode: bool, text: &mut Vec<TextInput>) -> Frame {
-        if text_mode {
-            let down = device::raylib::keys();
-            self.gate.update(true, down);
-            let gate = &self.gate;
-            let pressed = |name: &str| {
+    fn read_frame(&mut self, time: f64, text: &mut Vec<TextInput>) -> Frame {
+        let frame = self.input.read(time);
+        collect_text(
+            frame.keyboard_is_gamepad,
+            || unsafe { ffi::GetCharPressed() },
+            |name| {
                 let Some(k) = device::key_index(name) else { return false };
                 let key = device::raylib::raylib_key(k) as i32;
-                gate.allows(k) && unsafe { ffi::IsKeyPressed(key) || ffi::IsKeyPressedRepeat(key) }
-            };
-            loop {
-                let c = unsafe { ffi::GetCharPressed() };
-                if c == 0 {
-                    break;
-                }
-                if let Some(ch) = char::from_u32(c as u32) {
-                    text.push(TextInput::Char(ch));
-                }
-            }
-            if pressed("Backspace") {
-                text.push(TextInput::Backspace);
-            }
-            if pressed("Enter") {
-                text.push(TextInput::Submit);
-            }
-            if pressed("Escape") {
-                text.push(TextInput::Cancel);
-            }
-            let blocked = self.gate.blocked;
-            return self.input.read_filtered(time, true, |keys| *keys &= !blocked);
-        }
-        // Drain typed characters so they don't arrive when a text field opens later.
-        while unsafe { ffi::GetCharPressed() } != 0 {}
-        // Single-pass keyboard scan: update the release gate directly from the
-        // unfiltered key bitmask read inside `read_filtered`.
-        let gate = &mut self.gate;
-        self.input.read_filtered(time, false, |keys| {
-            gate.update(false, *keys);
-            *keys &= !gate.blocked;
-        })
+                unsafe { ffi::IsKeyPressed(key) || ffi::IsKeyPressedRepeat(key) }
+            },
+            text,
+        );
+        frame
     }
 
     #[cfg(target_os = "emscripten")]
-    fn read_frame(&mut self, time: f64, text_mode: bool, text: &mut Vec<TextInput>) -> Frame {
-        let frame = self.input.read(time, text_mode);
-        for c in device::web::text() {
-            text.push(match c {
-                '\u{8}' => TextInput::Backspace,
-                '\n' => TextInput::Submit,
-                '\u{1b}' => TextInput::Cancel,
-                c => TextInput::Char(c),
-            });
-        }
-        frame
+    fn read_frame(&mut self, time: f64, _text: &mut Vec<TextInput>) -> Frame {
+        self.input.read(time)
     }
 
     fn read_mouse(&mut self, scale: f32, out: &mut Vec<Pointer>) {
@@ -617,6 +550,39 @@ impl Controls {
     }
 }
 
+/// Collects typed text when the keyboard is a pure text keyboard (`!keyboard_is_gamepad`),
+/// and drains `next_char` otherwise so desktop typing never duplicates virtual-gamepad buttons.
+#[cfg(any(test, not(target_os = "emscripten")))]
+fn collect_text(
+    keyboard_is_gamepad: bool,
+    mut next_char: impl FnMut() -> i32,
+    mut key_pressed: impl FnMut(&str) -> bool,
+    text: &mut Vec<TextInput>,
+) {
+    if keyboard_is_gamepad {
+        while next_char() != 0 {}
+        return;
+    }
+    loop {
+        let c = next_char();
+        if c == 0 {
+            break;
+        }
+        if let Some(ch) = char::from_u32(c as u32) {
+            text.push(TextInput::Char(ch));
+        }
+    }
+    if key_pressed("Backspace") {
+        text.push(TextInput::Backspace);
+    }
+    if key_pressed("Enter") {
+        text.push(TextInput::Submit);
+    }
+    if key_pressed("Escape") {
+        text.push(TextInput::Cancel);
+    }
+}
+
 /// Whether the mouse moved from `last` to `now`, both in window points.
 fn mouse_moved(last: Option<(f32, f32)>, now: (f32, f32)) -> bool {
     last.is_some_and(|(px, py)| (px - now.0).abs() > 0.01 || (py - now.1).abs() > 0.01)
@@ -627,10 +593,6 @@ mod tests {
     use super::*;
     use gizlet_device_input::{Pad, Raw};
 
-    fn key(name: &str) -> usize {
-        device::key_index(name).unwrap()
-    }
-
     #[test]
     fn only_the_mouse_moving_is_a_movement() {
         assert!(!mouse_moved(None, (40.0, 30.0)), "the first position");
@@ -639,21 +601,17 @@ mod tests {
     }
 
     #[test]
-    fn keys_held_across_text_mode_changes_wait_for_release() {
-        let (esc, enter) = (key("Escape"), key("Enter"));
-        let mut gate = KeyGate::default();
-        gate.update(true, 0);
-        assert!(gate.allows(esc));
-        // Escape closes the keyboard and is still down on the next frame.
-        gate.update(false, 1 << esc);
-        assert!(!gate.allows(esc));
-        gate.update(false, 1 << esc);
-        assert!(!gate.allows(esc), "still held");
-        gate.update(false, 0);
-        assert!(gate.allows(esc), "released");
-        // Enter that opened the keyboard does not type into it.
-        gate.update(true, 1 << enter);
-        assert!(!gate.allows(enter));
+    fn keyboard_is_gamepad_drains_chars_and_pure_keyboard_collects_text() {
+        let mut chars = std::collections::VecDeque::from(['a' as i32, 'b' as i32, 0]);
+        let mut text = Vec::new();
+        collect_text(true, || chars.pop_front().unwrap_or(0), |_| true, &mut text);
+        assert!(chars.is_empty(), "GetCharPressed queue must be drained");
+        assert!(text.is_empty(), "virtual gamepad keyboard must not emit TextInput");
+
+        let mut chars = std::collections::VecDeque::from(['h' as i32, 'i' as i32, 0]);
+        let mut text = Vec::new();
+        collect_text(false, || chars.pop_front().unwrap_or(0), |k| k == "Enter", &mut text);
+        assert_eq!(text, [TextInput::Char('h'), TextInput::Char('i'), TextInput::Submit]);
     }
 
     #[test]

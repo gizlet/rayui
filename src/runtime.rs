@@ -1647,12 +1647,6 @@ impl Runtime {
             }
         }
     }
-
-    /// Whether a text field takes the keyboard now.
-    pub fn text_mode<M>(&self, layout: &Layout<M>) -> bool {
-        let range = layout.active_range();
-        range.clone().any(|i| layout.nodes[i].el.on.text.is_some() && layout.reachable(i, &range))
-    }
 }
 
 fn same_geometry(a: &(Rect, Vec<(f32, f32)>), b: &(Rect, Vec<(f32, f32)>)) -> bool {
@@ -2721,7 +2715,6 @@ mod tests {
         let el: Element<Msg> = column([carousel(0, cards, Msg::Tab)]).fill();
         let l = lay(&el, 960.0, 720.0);
         let mut rt = Runtime::new();
-        assert!(!rt.text_mode(&l));
         let typed = Input { text: vec![crate::platform::input::TextInput::Char('a')], ..Input::default() };
         assert!(rt.process(&l, &typed, &theme, 0.0).is_empty());
     }

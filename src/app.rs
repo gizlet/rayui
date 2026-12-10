@@ -296,7 +296,6 @@ struct Runner<A: App> {
     drawn_at: Option<f64>,
     active_at: f64,
     last_moving: bool,
-    text_mode: bool,
     quit: bool,
     #[cfg(not(target_os = "emscripten"))]
     timing: FrameTiming,
@@ -385,7 +384,6 @@ pub fn run<A: App>(app: A) {
         drawn_at: None,
         active_at: now,
         last_moving: true,
-        text_mode: false,
         quit: false,
         #[cfg(not(target_os = "emscripten"))]
         timing: FrameTiming::default(),
@@ -444,7 +442,7 @@ impl<A: App> Runner<A> {
         let themed = theme != self.painter.theme;
         self.painter.theme = theme;
 
-        let mut input = self.controls.read(dt, now, self.text_mode, self.painter.scale);
+        let mut input = self.controls.read(dt, now, self.painter.scale);
         let mut shot = None;
         if let Some(script) = &mut self.script {
             match script.step(&mut input) {
@@ -544,7 +542,6 @@ impl<A: App> Runner<A> {
         self.rt.validate_focus(&l, now);
         let moving = self.rt.step(&l, &theme, now, dt);
         self.last_moving = moving;
-        self.text_mode = self.rt.text_mode(&l);
 
         let sounds = self.app.sounds();
         for sfx in self.rt.take_sounds().into_iter().chain(cx.sounds.drain(..)) {
