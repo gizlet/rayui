@@ -82,6 +82,8 @@ Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the c
 
 Programs that map buttons themselves, such as a launcher or a button test, can call [`Controls::read_raw`](src/platform/input.rs) instead of `read`. It returns the Gizlet buttons the controllers and the keyboard hold, through the mapping, and typed text, before auto-repeat. Buttons the system already handles for every app, such as Gizlet OS's volume keys on `/dev/input/gizlet-volume-keys`, come apart in `RawInput::system`, so they can be shown without acting on them twice.
 
+`Controls` also exposes device feedback from `gizlet-device-input` (`capabilities`, `rumble`, `stop_rumble`, `set_led`, `set_led_zone`, and `clear_leds`, alongside re-exported `Capabilities`, `LedPosition`, and `LedZone`). Programs that drive [`sound::Player`](src/platform/sound.rs) directly, such as an audio test, can call `Player::set_paused(true)` to close raylib's audio device before returning and `set_paused(false)` to let future sounds reopen it on demand.
+
 ### Background audio
 
 An app that declares `background = ["audio"]` in its `gizlet.toml` can go home from Gizlet OS's FN menu and keep playing. The system shows what it plays in the FN menu and on the home screen's Now Playing page, and sends back the commands the player picks there. [`media::Session`](src/media.rs) reports what plays, and `poll` returns those commands; call it every frame, from `App::tick` in a rayui app, as the loop keeps running in the background.
@@ -150,7 +152,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
 | [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units with an optional zoom, text fitting and wrapping, clipping, vector icons and Gizlet Sans's Phosphor icons |
 | [`media`](src/media.rs) | Media sessions for background audio on Gizlet OS: what plays, the system's commands, other apps' audio and the music volume |
-| [`platform`](src/platform/mod.rs) | Controls (Gizlet buttons from gizlet-device-input, the mouse), font atlases, interface sounds, the clock and battery |
+| [`platform`](src/platform/mod.rs) | Controls (Gizlet buttons and device feedback from gizlet-device-input, the mouse), font atlases, interface sounds, the clock and battery |
 
 ## Running the gallery
 
