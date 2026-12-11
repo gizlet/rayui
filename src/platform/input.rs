@@ -16,6 +16,7 @@
 
 use crate::geom::Dir;
 use gizlet_device_input::{self as device, Frame, InputConfig, Mapped};
+pub use gizlet_device_input::{Capabilities, LedPosition, LedZone};
 use raylib_sys as ffi;
 
 /// What the user asked for, whatever they pressed.
@@ -504,6 +505,38 @@ impl Controls {
         input
     }
 
+    /// The rumble and gamepad LED capabilities currently available.
+    pub fn capabilities(&self) -> Capabilities {
+        self.input.capabilities()
+    }
+
+    /// Plays a dual-motor rumble effect (`strong` and `weak` clamped to `0..=1`)
+    /// for `duration_ms` milliseconds. Stops rumble if `duration_ms == 0` or
+    /// both magnitudes are `<= 0`.
+    pub fn rumble(&mut self, strong: f32, weak: f32, duration_ms: u32) {
+        self.input.rumble(strong, weak, duration_ms);
+    }
+
+    /// Stops any active rumble effect.
+    pub fn stop_rumble(&mut self) {
+        self.input.stop_rumble();
+    }
+
+    /// Sets every writable gamepad LED zone to `(r, g, b)`.
+    pub fn set_led(&mut self, r: u8, g: u8, b: u8) {
+        self.input.set_led(r, g, b);
+    }
+
+    /// Sets one gamepad LED `zone` (index into [`Capabilities::leds`]) to `(r, g, b)`.
+    pub fn set_led_zone(&mut self, zone: usize, r: u8, g: u8, b: u8) {
+        self.input.set_led_zone(zone, r, g, b);
+    }
+
+    /// Turns off all writable gamepad LED zones.
+    pub fn clear_leds(&mut self) {
+        self.input.clear_leds();
+    }
+
     fn read_frame(&mut self, time: f64, text: &mut Vec<TextInput>) -> Frame {
         let frame = self.input.read(time);
         collect_text(
@@ -741,5 +774,23 @@ mod tests {
         let mut out = Vec::new();
         r.step(&[], &[Held::Activate, Held::Move(Dir::Down)], 0.016, &mut out);
         assert_eq!(out, [Action::Move(Dir::Down), Action::Activate]);
+    }
+
+    #[test]
+    fn controls_feedback_delegation_returns_capabilities_without_panicking() {
+        let mut controls = Controls::with_config(InputConfig::default());
+        let caps: Capabilities = controls.capabilities();
+        assert_eq!(caps.rumble, caps.rumble_devices > 0);
+        for zone in &caps.leds {
+            let _: LedPosition = zone.position;
+            let _: &LedZone = zone;
+        }
+        controls.rumble(1.0, 0.5, 100);
+        controls.rumble(f32::NAN, -1.0, 0);
+        controls.stop_rumble();
+        controls.set_led(255, 128, 0);
+        controls.set_led_zone(0, 10, 20, 30);
+        controls.set_led_zone(99, 10, 20, 30);
+        controls.clear_leds();
     }
 }
