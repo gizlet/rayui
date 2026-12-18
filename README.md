@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.6.1" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.7.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -77,6 +77,10 @@ Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the c
 ### Zoom
 
 `App::zoom` (or `Painter::zoom` followed by `painter.resize()`) draws everything larger: at 1.2 the screen holds a sixth fewer logical units, as in Gizlet OS's Comfort layout. The on-screen keyboard shortens its keys when the screen is too short for it. The Gallery's Settings tab switches between 100%, 120% and 140%.
+
+### Frosted glass
+
+Self-drawn apps can put bars, panels and dialogs on frosted glass that shows the page under them, blurred. Before `BeginDrawing()`, and after painting any off-screen pictures the page uses, paint the page with `painter.paint_backdrop(sig, |p| …)`, or between `painter.begin_backdrop(sig)` and `painter.end_backdrop()` when the code that draws it needs the painter from your own struct. rayui paints it into a picture the size of the screen, shrinks that to a quarter and blurs it, all before the frame starts, so a tile-based GPU like the handhelds' Mali never switches render targets mid-frame. In the frame, `painter.backdrop(blur, dim)` lays the page down in one opaque pass, from sharp (`blur` 0) to frosted (1) and darkened by `dim`, in place of drawing it; then `painter.frosted(x, y, w, h, radius, tint)` puts the blurred page under each bar or panel with `tint` over it. Pass the same `sig` while the page stays the same, and neither the page nor its blur is painted again. Where the GPU has no shaders, the page shows sharp and the glass is its tint.
 
 ### Raw controls
 
