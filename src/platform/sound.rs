@@ -142,6 +142,11 @@ fn wave(data: &[i16]) -> ffi::Wave {
 }
 
 /// Plays `sound` at `gain` (0–1), panned to `pan` (-1 left, 0 middle, 1 right).
+///
+/// raylib 6 takes the pan in this same range, 0 centered (raylib.h:
+/// `SetSoundPan ... (-1.0 left, 0.0 center, 1.0 right)`), and so do both
+/// raylibs in Gizlet runtime 1 (6.0 and 6.2). raylib 5 used 0..1 with 0.5
+/// centered; rayui does not link raylib 5, so the value passes through as is.
 fn play_raylib(sound: ffi::Sound, gain: f32, pan: f32) {
     unsafe {
         ffi::SetSoundVolume(sound, gain.clamp(0.0, 1.0));

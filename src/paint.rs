@@ -394,7 +394,31 @@ fn is_word_char(c: char) -> bool {
         )
 }
 
-/// Splits `text` into lines no wider than `max_w`, between words or CJK characters.
+/// Full-width punctuation that may not start a line.
+fn closes_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '》'
+            | '〉'
+            | '】'
+            | '…'
+            | '％'
+    )
+}
+
+/// Splits `text` into lines no wider than `max_w`, between words or CJK
+/// characters, never with a line starting in punctuation such as `，`.
 pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weight) -> Vec<String> {
     let mut lines = Vec::new();
     let mut raw_tokens: Vec<(usize, usize)> = Vec::new();
@@ -411,7 +435,13 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
                 if let Some(ws) = word_start.take() {
                     raw_tokens.push((ws, idx));
                 }
-                raw_tokens.push((idx, idx + c.len_utf8()));
+                let end = idx + c.len_utf8();
+                match raw_tokens.last_mut() {
+                    // Chinese and Japanese punctuation never starts a line: it
+                    // goes with what comes before it, to the next line if need be.
+                    Some(last) if closes_cjk(c) && last.1 == idx => last.1 = end,
+                    _ => raw_tokens.push((idx, end)),
+                }
             }
         }
         if let Some(ws) = word_start {
@@ -1810,6 +1840,16 @@ mod tests {
         assert!((s - 0.8).abs() < 1e-6 && (w - 800.0).abs() < 1e-3 && (h - 600.0).abs() < 1e-3);
         let (_, w, h) = zoomed_logical_size(480.0, 640.0, 1.2);
         assert!((w - 600.0).abs() < 1e-3 && (h - 800.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn cjk_punctuation_never_starts_a_line() {
+        // Four characters fit; the comma would start the second line, so the
+        // character before it goes down with it.
+        let lines = wrap(&mut Mono, "一二三四，五六", 20.0, 10.0, Weight::Regular);
+        assert_eq!(lines, ["一二三", "四，五六"]);
+        let lines = wrap(&mut Mono, "好的。」再见", 15.0, 10.0, Weight::Regular);
+        assert!(lines.iter().all(|l| !l.starts_with(['。', '」'])), "{lines:?}");
     }
 
     #[test]
