@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.8.0" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.9.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -84,7 +84,7 @@ Self-drawn apps can put bars, panels and dialogs on frosted glass that shows the
 
 ### Sounds
 
-The interface sounds are synthesized when the audio device first opens, so apps ship no sound files: small glass bells, wooden taps and bubbles in one pentatonic scale, in stereo, each voice placed left or right in a little room. The runtime plays `Sfx::Move` as the focus moves, `Confirm` and `Back`, `On` and `Off` as a switch or check box is pressed, `Tab` on L and R, and `Edge` when nothing more is that way. Self-drawn apps play any of them, `Open`, `Close` and `Launch` too, with `Player::play`, or with `Player::play_at` to pan them from -1 (left) to 1 (right), so a sound comes from where the focus is. `cargo run --example sounds -- DIR` writes them all as WAV files.
+The interface sounds are synthesized when the audio device first opens, so apps ship no sound files: small glass bells, wooden taps and bubbles in one pentatonic scale, in stereo, each voice placed left or right in a little room. The runtime plays `Sfx::Move` as the focus moves, `Confirm` and `Back`, `On` and `Off` as a switch or check box is pressed, `Tab` on L and R, and `Edge` when nothing more is that way. Self-drawn apps play any of them, `Open`, `Close` and `Launch` too, with `Player::play`, or with `Player::play_at` to pan them from -1 (left) to 1 (right), so a sound comes from where the focus is. They can also stream one looping background music track from memory (such as `.mp3`, `.ogg` or `.wav`) on the same audio device and worker thread with `Player::play_music`, `Player::set_music_volume` and `Player::stop_music`; on the web, call `Player::unlock` inside a user gesture handler so the device opens synchronously and stays open while `Player::tick` keeps any active stream fed. `cargo run --example sounds -- DIR` writes the interface sounds as WAV files.
 
 ### Raw controls
 
