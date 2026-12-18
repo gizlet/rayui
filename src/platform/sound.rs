@@ -1,65 +1,99 @@
-//! Interface sounds: short tones synthesized here and played through raylib's
-//! audio device, so the launcher ships no sound files.
+//! Interface sounds: short stereo sounds synthesized here (see `synth.rs`)
+//! and played through raylib's audio device, so apps ship no sound files.
 //!
-//! The device is opened for the first sound and closed again after
-//! [`IDLE_SECONDS`] of quiet, so an idle launcher runs no mixing thread and
-//! leaves the codec and its amplifier off. On Gizlet OS the sounds play through
-//! ALSA's default device at the system volume.
+//! They are small, bright and musical, like a game console's: glass bells,
+//! wooden taps and bubbles in one pentatonic scale, each placed left or
+//! right, in a little room. [`Player::play_at`] also pans a whole sound, so
+//! it can come from where the focus is on the screen.
+//!
+//! The device is opened for the first sound and closed again once the last
+//! one has finished and [`IDLE_SECONDS`] more have passed in quiet, so an idle
+//! launcher runs no mixing thread and leaves the codec and its amplifier off.
+//! On Gizlet OS the sounds play through ALSA's default device at the system
+//! volume.
 
 use raylib_sys as ffi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sfx {
-    /// The focus moved, or a choice or slider changed.
+    /// The focus moved: a small glass tick.
     Move,
-    /// A page, menu or keyboard opened, or something was chosen or switched.
+    /// Something was chosen: two bells rising.
     Confirm,
-    /// A page, menu or keyboard closed.
+    /// Going back: two notes falling.
     Back,
-    /// The volume was set: played at the new level.
+    /// The volume was set: one plain bubble, played at the new level.
     Volume,
+    /// A panel, menu or page opened: a bubble rising with a rush of air.
+    Open,
+    /// A panel, menu or page closed: the same falling.
+    Close,
+    /// A switch turned on: two taps rising.
+    On,
+    /// A switch turned off: two taps falling.
+    Off,
+    /// Nothing more that way: a low knock.
+    Edge,
+    /// A tab or section changed, as with L and R: a flick and a tap.
+    Tab,
+    /// A game or app is starting: an arpeggio and a shimmer.
+    Launch,
 }
 
 impl Sfx {
-    pub const ALL: [Sfx; 4] = [Sfx::Move, Sfx::Confirm, Sfx::Back, Sfx::Volume];
+    /// Every sound, in the order they are declared.
+    pub const ALL: [Sfx; 11] = [
+        Sfx::Move,
+        Sfx::Confirm,
+        Sfx::Back,
+        Sfx::Volume,
+        Sfx::Open,
+        Sfx::Close,
+        Sfx::On,
+        Sfx::Off,
+        Sfx::Edge,
+        Sfx::Tab,
+        Sfx::Launch,
+    ];
 
-    /// The notes played in turn: frequency in Hz, seconds and loudness (0–1).
-    fn notes(self) -> &'static [(f32, f32, f32)] {
+    /// Its name, in lowercase: for files and logs.
+    pub fn name(self) -> &'static str {
         match self {
-            Sfx::Move => &[(1568.0, 0.03, 0.2)],
-            Sfx::Confirm => &[(1047.0, 0.04, 0.24), (1568.0, 0.07, 0.24)],
-            Sfx::Back => &[(1319.0, 0.04, 0.22), (880.0, 0.07, 0.22)],
-            Sfx::Volume => &[(988.0, 0.09, 0.5)],
+            Sfx::Move => "move",
+            Sfx::Confirm => "confirm",
+            Sfx::Back => "back",
+            Sfx::Volume => "volume",
+            Sfx::Open => "open",
+            Sfx::Close => "close",
+            Sfx::On => "on",
+            Sfx::Off => "off",
+            Sfx::Edge => "edge",
+            Sfx::Tab => "tab",
+            Sfx::Launch => "launch",
         }
     }
 }
 
 pub const RATE: u32 = 44_100;
-/// Seconds without a sound before the device is closed. Kept short enough that
-/// handheld codecs power down within a second of the last UI click, while long
-/// enough to outlast rapid button presses without reopening ALSA.
+/// Every sound has two channels, left and right, interleaved.
+pub const CHANNELS: u32 = 2;
+/// Seconds without a sound after the last one ends before the device is
+/// closed. Kept short enough that handheld codecs power down within a second
+/// of the last UI click, while long enough to outlast rapid button presses
+/// without reopening ALSA.
 const IDLE_SECONDS: f64 = 0.6;
 /// Seconds before opening a device that failed to open is tried again.
 const RETRY_SECONDS: f64 = 30.0;
 
-/// The sound as mono 16-bit samples at [`RATE`]: each note a sine with a soft
-/// second harmonic, a quick attack and an exponential decay that ends at zero.
+/// The sound as interleaved 16-bit stereo samples at [`RATE`], starting and
+/// ending at silence.
 pub fn samples(sfx: Sfx) -> Vec<i16> {
-    let mut out = Vec::new();
-    for &(hz, seconds, gain) in sfx.notes() {
-        let n = (seconds * RATE as f32) as usize;
-        let attack = RATE as f32 * 0.002;
-        let release = RATE as f32 * 0.004;
-        for i in 0..n {
-            let t = i as f32 / RATE as f32;
-            let phase = std::f32::consts::TAU * hz * t;
-            let tone = phase.sin() + 0.2 * (2.0 * phase).sin();
-            let left = (n - i) as f32;
-            let envelope = (i as f32 / attack).min(1.0) * (-5.0 * t / seconds).exp() * (left / release).min(1.0);
-            out.push((tone / 1.2 * envelope * gain * i16::MAX as f32) as i16);
-        }
-    }
-    out
+    super::synth::render(sfx)
+}
+
+/// How long `samples` lasts, in seconds.
+fn seconds(samples: &[i16]) -> f64 {
+    samples.len() as f64 / f64::from(CHANNELS) / f64::from(RATE)
 }
 
 /// Plays [`Sfx`] on raylib's audio device, which it opens and closes as needed.
@@ -78,7 +112,8 @@ pub struct Player {
 
 #[cfg(not(target_os = "emscripten"))]
 enum AudioCmd {
-    Play(Sfx, f32),
+    /// A sound, its gain and its pan.
+    Play(Sfx, f32, f32),
     Release(std::sync::mpsc::Sender<()>),
     Shutdown,
 }
@@ -89,9 +124,35 @@ trait AudioBackend: Send + 'static {
     fn is_device_ready(&mut self) -> bool;
     fn init_device(&mut self);
     fn close_device(&mut self);
+    /// Loads interleaved stereo samples.
     fn load_sound(&mut self, data: &[i16]) -> Self::Sound;
     fn unload_sound(&mut self, sound: Self::Sound);
-    fn play_sound(&mut self, sound: Self::Sound, gain: f32);
+    fn play_sound(&mut self, sound: Self::Sound, gain: f32, pan: f32);
+}
+
+/// A raylib wave over interleaved stereo `data`, which raylib copies when it loads it.
+fn wave(data: &[i16]) -> ffi::Wave {
+    ffi::Wave {
+        frameCount: (data.len() / CHANNELS as usize) as u32,
+        sampleRate: RATE,
+        sampleSize: 16,
+        channels: CHANNELS,
+        data: data.as_ptr() as *mut std::ffi::c_void,
+    }
+}
+
+/// Plays `sound` at `gain` (0–1), panned to `pan` (-1 left, 0 middle, 1 right).
+///
+/// raylib 6 takes the pan in this same range, 0 centered (raylib.h:
+/// `SetSoundPan ... (-1.0 left, 0.0 center, 1.0 right)`), and so do both
+/// raylibs in Gizlet runtime 1 (6.0 and 6.2). raylib 5 used 0..1 with 0.5
+/// centered; rayui does not link raylib 5, so the value passes through as is.
+fn play_raylib(sound: ffi::Sound, gain: f32, pan: f32) {
+    unsafe {
+        ffi::SetSoundVolume(sound, gain.clamp(0.0, 1.0));
+        ffi::SetSoundPan(sound, pan.clamp(-1.0, 1.0));
+        ffi::PlaySound(sound);
+    }
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -114,14 +175,7 @@ impl AudioBackend for RaylibAudio {
     }
 
     fn load_sound(&mut self, data: &[i16]) -> ffi::Sound {
-        let wave = ffi::Wave {
-            frameCount: data.len() as u32,
-            sampleRate: RATE,
-            sampleSize: 16,
-            channels: 1,
-            data: data.as_ptr() as *mut std::ffi::c_void,
-        };
-        unsafe { ffi::LoadSoundFromWave(wave) }
+        unsafe { ffi::LoadSoundFromWave(wave(data)) }
     }
 
     fn unload_sound(&mut self, sound: ffi::Sound) {
@@ -131,11 +185,8 @@ impl AudioBackend for RaylibAudio {
         }
     }
 
-    fn play_sound(&mut self, sound: ffi::Sound, gain: f32) {
-        unsafe {
-            ffi::SetSoundVolume(sound, gain.clamp(0.0, 1.0));
-            ffi::PlaySound(sound);
-        }
+    fn play_sound(&mut self, sound: ffi::Sound, gain: f32, pan: f32) {
+        play_raylib(sound, gain, pan);
     }
 }
 
@@ -184,6 +235,9 @@ fn audio_thread<B: AudioBackend>(
     let mut owned_device = false;
     let mut retry_at: Option<Instant> = None;
     let cached: Vec<Vec<i16>> = Sfx::ALL.into_iter().map(samples).collect();
+    let lengths: Vec<Duration> = cached.iter().map(|s| Duration::from_secs_f64(seconds(s))).collect();
+    // When the sounds played so far have all finished.
+    let mut quiet_at = Instant::now();
     let idle = Duration::from_secs_f64(IDLE_SECONDS);
     let retry = Duration::from_secs_f64(RETRY_SECONDS);
 
@@ -211,7 +265,7 @@ fn audio_thread<B: AudioBackend>(
                 Err(_) => break,
             }
         } else {
-            match rx.recv_timeout(idle) {
+            match rx.recv_timeout(quiet_at.saturating_duration_since(Instant::now()) + idle) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
                     close(&mut backend, &mut sounds, &mut owned_device);
@@ -227,7 +281,7 @@ fn audio_thread<B: AudioBackend>(
                 retry_at = None;
                 let _ = ack_tx.send(());
             }
-            AudioCmd::Play(sfx, gain) => {
+            AudioCmd::Play(sfx, gain, pan) => {
                 if abort_init.load(Ordering::Acquire) {
                     break;
                 }
@@ -257,8 +311,9 @@ fn audio_thread<B: AudioBackend>(
                     }
                     audio_open.store(true, Ordering::Release);
                 }
-                let i = Sfx::ALL.iter().position(|&s| s == sfx).unwrap_or(0);
-                backend.play_sound(sounds[i], gain);
+                let i = sfx as usize;
+                backend.play_sound(sounds[i], gain, pan);
+                quiet_at = quiet_at.max(Instant::now() + lengths[i]);
             }
         }
     }
@@ -267,8 +322,14 @@ fn audio_thread<B: AudioBackend>(
 
 #[cfg(not(target_os = "emscripten"))]
 impl Player {
-    /// Plays `sfx` at `gain` (0–1); `now` is the time in seconds.
-    pub fn play(&mut self, sfx: Sfx, gain: f32, _now: f64) {
+    /// Plays `sfx` at `gain` (0–1), in the middle; `now` is the time in seconds.
+    pub fn play(&mut self, sfx: Sfx, gain: f32, now: f64) {
+        self.play_at(sfx, gain, 0.0, now);
+    }
+
+    /// Plays `sfx` at `gain` (0–1), panned to `pan`: -1 left, 0 the middle, 1
+    /// right, so it can come from where the focus is on the screen.
+    pub fn play_at(&mut self, sfx: Sfx, gain: f32, pan: f32, _now: f64) {
         if self.shut_down || self.paused {
             return;
         }
@@ -276,7 +337,7 @@ impl Player {
             self.worker = AudioWorker::spawn();
         }
         if let Some(w) = &self.worker {
-            let _ = w.tx.send(AudioCmd::Play(sfx, gain));
+            let _ = w.tx.send(AudioCmd::Play(sfx, gain, pan));
         }
     }
 
@@ -344,7 +405,10 @@ impl Drop for Player {
 pub struct Player {
     /// One loaded sound per [`Sfx::ALL`] while the device is open.
     sounds: Vec<ffi::Sound>,
-    last_play: f64,
+    /// Every sound's samples, made the first time the device opens.
+    cached: Vec<Vec<i16>>,
+    /// When the sounds played so far have all finished.
+    quiet_at: f64,
     /// When opening may be tried again after a failure.
     retry_at: Option<f64>,
     paused: bool,
@@ -352,26 +416,28 @@ pub struct Player {
 
 #[cfg(target_os = "emscripten")]
 impl Player {
-    /// Plays `sfx` at `gain` (0–1); `now` is the time in seconds.
+    /// Plays `sfx` at `gain` (0–1), in the middle; `now` is the time in seconds.
     pub fn play(&mut self, sfx: Sfx, gain: f32, now: f64) {
+        self.play_at(sfx, gain, 0.0, now);
+    }
+
+    /// Plays `sfx` at `gain` (0–1), panned to `pan`: -1 left, 0 the middle, 1
+    /// right, so it can come from where the focus is on the screen.
+    pub fn play_at(&mut self, sfx: Sfx, gain: f32, pan: f32, now: f64) {
         if self.paused {
             return;
         }
         if self.sounds.is_empty() && !self.open(now) {
             return;
         }
-        self.last_play = now;
-        let i = Sfx::ALL.iter().position(|&s| s == sfx).unwrap_or(0);
-        let sound = self.sounds[i];
-        unsafe {
-            ffi::SetSoundVolume(sound, gain.clamp(0.0, 1.0));
-            ffi::PlaySound(sound);
-        }
+        let i = sfx as usize;
+        play_raylib(self.sounds[i], gain, pan);
+        self.quiet_at = self.quiet_at.max(now + seconds(&self.cached[i]));
     }
 
-    /// Closes the device once it has been quiet for a while.
+    /// Closes the device once the last sound has finished and it has been quiet for a while.
     pub fn tick(&mut self, now: f64) {
-        if !self.sounds.is_empty() && now - self.last_play >= IDLE_SECONDS {
+        if !self.sounds.is_empty() && now - self.quiet_at >= IDLE_SECONDS {
             self.close();
         }
     }
@@ -406,17 +472,12 @@ impl Player {
             }
         }
         self.retry_at = None;
-        for sfx in Sfx::ALL {
-            let mut data = samples(sfx);
-            let wave = ffi::Wave {
-                frameCount: data.len() as u32,
-                sampleRate: RATE,
-                sampleSize: 16,
-                channels: 1,
-                data: data.as_mut_ptr().cast(),
-            };
+        if self.cached.is_empty() {
+            self.cached = Sfx::ALL.into_iter().map(samples).collect();
+        }
+        for data in &self.cached {
             // raylib copies the samples into its own buffer.
-            self.sounds.push(unsafe { ffi::LoadSoundFromWave(wave) });
+            self.sounds.push(unsafe { ffi::LoadSoundFromWave(wave(data)) });
         }
         true
     }
@@ -447,23 +508,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sounds_are_short_and_end_silent() {
+    fn every_sound_has_its_place_in_all() {
+        for (i, sfx) in Sfx::ALL.into_iter().enumerate() {
+            assert_eq!(sfx as usize, i, "{sfx:?}");
+        }
+        let names: std::collections::HashSet<_> = Sfx::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(names.len(), Sfx::ALL.len());
+    }
+
+    #[test]
+    fn sounds_are_short_stereo_and_end_silent() {
+        const { assert!(IDLE_SECONDS < 1.0, "the device powers down within a second of the last sound") };
         for sfx in Sfx::ALL {
             let s = samples(sfx);
-            let seconds = s.len() as f32 / RATE as f32;
-            assert!((0.02..0.15).contains(&seconds), "{sfx:?} lasts {seconds} s");
-            assert!(
-                f64::from(seconds) + 0.25 < IDLE_SECONDS && IDLE_SECONDS < 1.0,
-                "idle timeout {IDLE_SECONDS} s should finish {sfx:?} ({seconds} s) yet power down within 1 s"
-            );
+            assert_eq!(s.len() % CHANNELS as usize, 0, "{sfx:?} has whole frames");
+            let secs = seconds(&s);
+            let longest = if sfx == Sfx::Launch { 1.3 } else { 0.7 };
+            assert!((0.04..longest).contains(&secs), "{sfx:?} lasts {secs} s");
             assert!(s.iter().any(|&v| v.unsigned_abs() > 2000), "{sfx:?} is audible");
+            assert!(s.iter().all(|&v| v > i16::MIN), "{sfx:?} does not clip");
+            let (first, last) = (&s[..2], &s[s.len() - 2..]);
             assert!(
-                s.first().unwrap().unsigned_abs() < 200 && s.last().unwrap().unsigned_abs() < 200,
-                "{sfx:?} starts and ends without a click"
+                first.iter().chain(last).all(|v| v.unsigned_abs() < 200),
+                "{sfx:?} starts and ends without a click: {first:?} … {last:?}"
             );
         }
         let peak = |sfx| samples(sfx).iter().map(|v| v.unsigned_abs()).max().unwrap();
-        assert!(peak(Sfx::Volume) > peak(Sfx::Move), "the volume sound is the loudest");
+        for sfx in Sfx::ALL {
+            assert!(peak(Sfx::Volume) >= peak(sfx), "the volume sound is the loudest, not {sfx:?}");
+        }
+        assert!(peak(Sfx::Move) < peak(Sfx::Confirm), "a step is quieter than a choice");
+    }
+
+    /// Voices placed left and right, and the room's reflections, which differ
+    /// on either side, make the two channels differ.
+    #[test]
+    fn sounds_are_wide() {
+        for sfx in Sfx::ALL {
+            let s = samples(sfx);
+            let (mut ll, mut rr, mut lr) = (0.0f64, 0.0f64, 0.0f64);
+            for &[l, r] in s.as_chunks::<2>().0 {
+                let (l, r) = (f64::from(l), f64::from(r));
+                (ll, rr, lr) = (ll + l * l, rr + r * r, lr + l * r);
+            }
+            let correlation = lr / (ll * rr).sqrt();
+            assert!(correlation < 0.995, "{sfx:?}: left and right are the same ({correlation})");
+            assert!(correlation > 0.2, "{sfx:?}: left and right hardly agree ({correlation})");
+        }
+    }
+
+    #[test]
+    fn a_wave_is_stereo() {
+        let s = samples(Sfx::Confirm);
+        let w = wave(&s);
+        assert_eq!((w.channels, w.sampleRate, w.sampleSize), (2, RATE, 16));
+        assert_eq!(w.frameCount as usize * 2, s.len());
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -481,7 +580,7 @@ mod tests {
             close_calls: usize,
             loaded_sounds: usize,
             unloaded_sounds: usize,
-            plays: Vec<(usize, f32)>,
+            plays: Vec<(usize, f32, f32)>,
             next_id: usize,
             in_init: bool,
             init_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -575,12 +674,26 @@ mod tests {
                 cvar.notify_all();
             }
 
-            fn play_sound(&mut self, sound: usize, gain: f32) {
+            fn play_sound(&mut self, sound: usize, gain: f32, pan: f32) {
                 let (lock, cvar) = &*self.shared;
                 let mut s = lock.lock().unwrap();
-                s.plays.push((sound, gain));
+                s.plays.push((sound, gain, pan));
                 cvar.notify_all();
             }
+        }
+
+        #[test]
+        fn play_at_passes_the_pan_and_play_plays_in_the_middle() {
+            let mock = MockAudio::default();
+            let mut player = Player { worker: AudioWorker::spawn_with(mock.clone()), ..Player::default() };
+            player.play_at(Sfx::Tab, 0.5, -0.7, 0.0);
+            player.play(Sfx::Move, 0.4, 0.1);
+            mock.wait_until(|s| s.plays.len() == 2);
+            mock.snapshot(|s| {
+                // Sounds load in the order of Sfx::ALL, from 1.
+                assert_eq!(s.plays[0], (Sfx::Tab as usize + 1, 0.5, -0.7));
+                assert_eq!(s.plays[1], (Sfx::Move as usize + 1, 0.4, 0.0));
+            });
         }
 
         #[test]

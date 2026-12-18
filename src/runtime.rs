@@ -287,6 +287,20 @@ fn slider_track(w: &Widget, r: Rect, theme: &Theme) -> Option<(f32, f32)> {
     }
 }
 
+/// The sound of pressing `w`: a switch or check box turning on or off, or a choice.
+fn press_sound(w: &Widget) -> Sfx {
+    match w {
+        Widget::Switch(on) | Widget::ListRow { trailing: Trailing::Switch(on) | Trailing::Check(on), .. } => {
+            if *on {
+                Sfx::Off
+            } else {
+                Sfx::On
+            }
+        }
+        _ => Sfx::Confirm,
+    }
+}
+
 /// The value an animated widget moves toward.
 fn anim_target(w: &Widget) -> Option<f32> {
     match w {
@@ -476,9 +490,10 @@ impl Runtime {
                         focus = Some(to);
                         self.reveal = true;
                         self.sounds.push(Sfx::Move);
-                    } else {
-                        // Nothing more that way: show the rest of the content.
-                        self.scroll_on(layout, focus, dir);
+                    } else if !self.scroll_on(layout, focus, dir) {
+                        // Nothing more that way, and no more content to show
+                        // that way either: a knock says so.
+                        self.sounds.push(Sfx::Edge);
                     }
                 }
                 Action::Adjust(steps) => {
@@ -492,9 +507,11 @@ impl Runtime {
                 }
                 Action::Activate => {
                     let acting = focus.map(|i| self.acting(layout, i));
-                    if let Some((m, _)) = acting.and_then(|i| layout.nodes[i].el.on.press.as_ref()) {
-                        msgs.push(m.clone());
-                        self.sounds.push(Sfx::Confirm);
+                    if let Some(i) = acting.filter(|&i| layout.nodes[i].el.on.press.is_some()) {
+                        if let Some((m, _)) = &layout.nodes[i].el.on.press {
+                            msgs.push(m.clone());
+                        }
+                        self.sounds.push(press_sound(&layout.nodes[i].el.widget));
                     }
                 }
                 Action::Secondary => {
@@ -517,7 +534,7 @@ impl Runtime {
                         self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.page.as_ref())
                     {
                         msgs.push(f(d));
-                        self.sounds.push(Sfx::Move);
+                        self.sounds.push(Sfx::Tab);
                     }
                 }
                 Action::Tertiary => {
@@ -610,6 +627,7 @@ impl Runtime {
         let toward = by.signum() as f32;
         if to == cur {
             st.swing.velocity -= toward * 160.0;
+            self.sounds.push(Sfx::Edge);
             return;
         }
         st.swing.velocity -= toward * 220.0;
@@ -786,7 +804,7 @@ impl Runtime {
                     self.sounds.push(Sfx::Back);
                 } else if let Some((m, _)) = &n.el.on.press {
                     msgs.push(m.clone());
-                    self.sounds.push(Sfx::Confirm);
+                    self.sounds.push(press_sound(&n.el.widget));
                 }
             }
             Pointer::Wheel { x, y, dx, dy } => {

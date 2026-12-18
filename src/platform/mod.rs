@@ -4,3 +4,4 @@ pub mod fonts;
 pub mod input;
 pub mod sound;
 pub mod status;
+mod synth;
