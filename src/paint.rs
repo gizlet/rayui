@@ -13,6 +13,8 @@ use crate::theme::{alpha, ColorScheme, Theme};
 use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
 use std::collections::{HashMap, HashSet};
 
+mod backdrop;
+
 /// Shared 128×128 procedural shape atlas (antialiased disc + white center texel,
 /// soft shadow disc, radial glow disc, 5-pointed rounded star) so rectangles,
 /// rounded rects, outlines, shadows, circles, rings, lines, triangles and glows
@@ -504,6 +506,8 @@ pub struct Painter {
     widths_count: usize,
     shapes: std::cell::RefCell<Option<ShapeAtlas>>,
     foil: std::cell::RefCell<Option<FoilShader>>,
+    /// The page under frosted glass, from [`Painter::begin_backdrop`].
+    backdrop: Option<backdrop::Backdrop>,
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
@@ -560,6 +564,7 @@ impl Painter {
             widths_count: 0,
             shapes: std::cell::RefCell::new(shapes),
             foil: std::cell::RefCell::new(None),
+            backdrop: None,
         };
         p.resize();
         p
@@ -1378,15 +1383,48 @@ impl Painter {
             Some(t) if (t.rt.texture.width, t.rt.texture.height) == (w as i32, h as i32) => t,
             _ => Target::new(w, h),
         };
-        let saved = (self.scale, self.dpi, self.origin, std::mem::take(&mut self.clips), self.opacity);
+        self.draw_into(target.rt, Color { r: 0, g: 0, b: 0, a: 0 }, origin, px, draw);
+        target.sig = sig;
+        target.last_used_frame = seq;
+        let tex = target.rt.texture;
+        self.targets.insert(key, target);
+        tex
+    }
+
+    /// Runs `draw` into the render target `rt`, as [`Painter::begin_target`] sets it up.
+    fn draw_into(
+        &mut self,
+        rt: ffi::RenderTexture2D,
+        clear: Color,
+        origin: (f32, f32),
+        px: f32,
+        draw: impl FnOnce(&mut Painter),
+    ) {
+        let saved = self.begin_target(rt, clear, origin, px);
+        draw(self);
+        self.end_target(saved);
+    }
+
+    /// Starts drawing into the render target `rt`, cleared to `clear` first,
+    /// at `px` pixels per logical unit with logical point `origin` at its top
+    /// left, until [`Painter::end_target`]. Color blends as usual and alpha
+    /// adds up, so on a clear target the picture's alpha comes out
+    /// premultiplied.
+    fn begin_target(&mut self, rt: ffi::RenderTexture2D, clear: Color, origin: (f32, f32), px: f32) -> Saved {
+        let saved = Saved {
+            scale: self.scale,
+            dpi: self.dpi,
+            origin: self.origin,
+            clips: std::mem::take(&mut self.clips),
+            opacity: self.opacity,
+        };
         unsafe {
             // A scissor set for the screen would cut the picture too.
-            if !saved.3.is_empty() {
+            if !saved.clips.is_empty() {
                 ffi::EndScissorMode();
             }
-            ffi::BeginTextureMode(target.rt);
-            ffi::ClearBackground(Color { r: 0, g: 0, b: 0, a: 0 });
-            // Color blends as usual; alpha adds up, so the picture is premultiplied.
+            ffi::BeginTextureMode(rt);
+            ffi::ClearBackground(clear);
             ffi::rlSetBlendFactorsSeparate(0x0302, 0x0303, 1, 0x0303, 0x8006, 0x8006);
             ffi::BeginBlendMode(ffi::BlendMode::BLEND_CUSTOM_SEPARATE as i32);
         }
@@ -1394,18 +1432,22 @@ impl Painter {
         self.dpi = 1.0;
         self.origin = origin;
         self.opacity = 1.0;
-        draw(self);
+        saved
+    }
+
+    /// Goes back to drawing on the screen, as it was before [`Painter::begin_target`].
+    fn end_target(&mut self, saved: Saved) {
         unsafe {
+            // A clip the drawing left open ends with the picture.
+            if !self.clips.is_empty() {
+                ffi::EndScissorMode();
+            }
             ffi::EndBlendMode();
             ffi::EndTextureMode();
         }
-        (self.scale, self.dpi, self.origin, self.clips, self.opacity) = saved;
+        Saved { scale: self.scale, dpi: self.dpi, origin: self.origin, clips: self.clips, opacity: self.opacity } =
+            saved;
         self.apply_clip();
-        target.sig = sig;
-        target.last_used_frame = seq;
-        let tex = target.rt.texture;
-        self.targets.insert(key, target);
-        tex
     }
 
     /// Marks `key` as already validated and painted for the current frame, to
@@ -1658,6 +1700,15 @@ impl Painter {
         self.outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 6.0, alpha(c, 0.18));
         self.outline(x, y, w, h, r, thick, c);
     }
+}
+
+/// What drawing into an off-screen picture changes, to put back afterwards.
+struct Saved {
+    scale: f32,
+    dpi: f32,
+    origin: (f32, f32),
+    clips: Vec<crate::geom::Rect>,
+    opacity: f32,
 }
 
 /// A depth-less Color-only off-screen picture, let go via cross-page LRU.
