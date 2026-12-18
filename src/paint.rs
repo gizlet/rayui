@@ -1241,12 +1241,10 @@ impl Painter {
         }
     }
 
-    /// Restricts drawing to the rectangle, within any enclosing clip, until [`Painter::pop_clip`].
+    /// Restricts drawing to the rectangle (relative to [`Painter::origin`]),
+    /// within any enclosing clip, until [`Painter::pop_clip`].
     pub fn push_clip(&mut self, r: crate::geom::Rect) {
-        let r = match self.clips.last() {
-            Some(outer) => outer.intersect(&r),
-            None => r,
-        };
+        let r = combine_clip(self.clips.last().copied(), r, self.origin);
         self.clips.push(r);
         self.apply_clip();
     }
@@ -1260,11 +1258,9 @@ impl Painter {
     }
 
     fn apply_clip(&self) {
-        if let Some(r) = self.clips.last() {
-            let s = self.scale;
-            let (x, y) = ((r.x * s).floor(), (r.y * s).floor());
-            let (w, h) = ((r.right() * s).ceil() - x, (r.bottom() * s).ceil() - y);
-            unsafe { ffi::BeginScissorMode(x as i32, y as i32, w.max(0.0) as i32, h.max(0.0) as i32) };
+        if let Some(&r) = self.clips.last() {
+            let (x, y, w, h) = scissor_px(r, self.scale);
+            unsafe { ffi::BeginScissorMode(x, y, w, h) };
         }
     }
 
@@ -1808,6 +1804,26 @@ impl Drop for Target {
     }
 }
 
+/// Translates `r` by `origin` into target space and intersects it with `outer`.
+pub(crate) fn combine_clip(
+    outer: Option<crate::geom::Rect>,
+    r: crate::geom::Rect,
+    origin: (f32, f32),
+) -> crate::geom::Rect {
+    let r = r.offset(origin.0, origin.1);
+    match outer {
+        Some(outer) => outer.intersect(&r),
+        None => r,
+    }
+}
+
+/// Converts a target-space clip rectangle into physical `BeginScissorMode` integers.
+fn scissor_px(r: crate::geom::Rect, scale: f32) -> (i32, i32, i32, i32) {
+    let (x, y) = ((r.x * scale).floor(), (r.y * scale).floor());
+    let (w, h) = ((r.right() * scale).ceil() - x, (r.bottom() * scale).ceil() - y);
+    (x as i32, y as i32, w.max(0.0) as i32, h.max(0.0) as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1831,6 +1847,28 @@ mod tests {
         // Square-ish screens keep at least 960 units along the long side.
         let (_, w, h) = logical_size(800.0, 720.0);
         assert!(w >= 960.0 && h < w);
+    }
+
+    #[test]
+    fn clip_follows_origin_and_intersects_in_target_space() {
+        use crate::geom::Rect;
+        let outer = combine_clip(None, Rect::new(0.0, 44.0, 192.0, 436.0), (120.0, 10.0));
+        assert_eq!(outer, Rect::new(120.0, 54.0, 192.0, 436.0));
+        assert_eq!(scissor_px(outer, 1.5), (180, 81, 288, 654));
+
+        // A nested clip after origin shifts intersects in target space.
+        let inner = combine_clip(Some(outer), Rect::new(10.0, 0.0, 300.0, 100.0), (150.0, 20.0));
+        assert_eq!(inner, Rect::new(160.0, 54.0, 152.0, 66.0));
+
+        // Negative origin (sliding off the left edge) stays valid and non-negative in width.
+        let slid = combine_clip(None, Rect::new(0.0, 0.0, 100.0, 50.0), (-40.0, 0.0));
+        assert_eq!(scissor_px(slid, 1.0), (-40, 0, 100, 50));
+
+        // Disjoint clips collapse to zero size.
+        let empty = combine_clip(Some(outer), Rect::new(500.0, 0.0, 40.0, 40.0), (0.0, 0.0));
+        assert!(empty.is_empty());
+        let (_, _, w, h) = scissor_px(empty, 1.0);
+        assert_eq!((w, h), (0, 0));
     }
 
     #[test]

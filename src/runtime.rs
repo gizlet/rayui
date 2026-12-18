@@ -225,6 +225,13 @@ fn card_clip<M>(layout: &Layout<M>, root: usize, c: usize) -> Option<Rect> {
         .reduce(|a, b| a.intersect(&b))
 }
 
+/// Computes a scroll container's child clip in target space using the scroll
+/// container's own `origin`, skipping the scissor when it matches `screen_clip`.
+fn next_scroll_clip(parent: Option<Rect>, rect: Rect, origin: (f32, f32), screen_clip: Rect) -> Option<Rect> {
+    let next = crate::paint::combine_clip(parent, rect, origin);
+    (parent.is_some() || next != screen_clip).then_some(next)
+}
+
 fn ease_out_back(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0) - 1.0;
     let c1 = 1.70158;
@@ -1166,15 +1173,16 @@ impl Runtime {
                 if matches!(n.el.widget, Widget::None) {
                     continue;
                 }
-                let want = clip.map(|cl| cl.offset(origin.0, origin.1));
-                if active_clip != want {
+                // `paint_target_cached` sets `p.origin = origin`, and `push_clip`
+                // translates by `p.origin`, so pass the layout-space clip directly.
+                if active_clip != clip {
                     if active_clip.is_some() {
                         p.pop_clip();
                     }
-                    if let Some(cl) = want {
+                    if let Some(cl) = clip {
                         p.push_clip(cl);
                     }
-                    active_clip = want;
+                    active_clip = clip;
                 }
                 // Disabled cards and their parts are drawn disabled.
                 let disabled = carousel_disabled
@@ -1402,73 +1410,81 @@ impl Runtime {
         now: f64,
     ) {
         let screen = layout.nodes.first().map_or(Rect::ZERO, |n| n.rect);
+        let base_origin = p.origin;
+        let screen_clip = screen.offset(base_origin.0, base_origin.1);
         let theme = p.theme;
         let occluders = self.modal_occluders(layout, screen, &theme, now);
         // (subtree end, opacity and origin to restore)
         let mut restore: Vec<(usize, f32, (f32, f32))> = Vec::new();
+        // (subtree end, target-space clip captured at each scrolling ancestor's origin)
+        let mut clip_stack: Vec<(usize, Rect)> = Vec::new();
         let mut disabled_until: Option<usize> = None;
-        let mut deferred: Option<(usize, States)> = None;
+        let mut deferred: Option<(usize, States, Option<Rect>)> = None;
         // Deferred keyboard key faces so all key backgrounds batch in ShapeAtlas
         // before drawing icon faces and grouped text faces (90 draws -> 3).
-        let mut key_faces: Vec<(usize, States, f32, (f32, f32))> = Vec::new();
+        type KeyFaceItem = (usize, States, f32, (f32, f32), Option<Rect>);
+        let mut key_faces: Vec<KeyFaceItem> = Vec::new();
         let focus = self.focus.and_then(|id| layout.index_of(id));
         let mut i = 0;
         // Keep the active scissor across consecutive siblings with the same
-        // clip rect so scrolling containers do not flush the render batch on
-        // every child.
+        // target-space clip rect so scrolling containers do not flush the
+        // render batch on every child.
         let mut active_clip: Option<Rect> = None;
-        let set_clip = |p: &mut Painter, active: &mut Option<Rect>, want: Option<Rect>| {
-            if *active == want {
+        let set_clip = |p: &mut Painter, active: &mut Option<Rect>, target: Option<Rect>| {
+            if *active == target {
                 return;
             }
             if active.is_some() {
                 p.pop_clip();
             }
-            if let Some(r) = want {
+            if let Some(r) = target {
+                // `target` was already translated by each clipping ancestor's origin.
+                let saved = p.origin;
+                p.origin = (0.0, 0.0);
                 p.push_clip(r);
+                p.origin = saved;
             }
-            *active = want;
+            *active = target;
         };
-        let flush_key_faces =
-            |p: &mut Painter, active: &mut Option<Rect>, faces: &mut Vec<(usize, States, f32, (f32, f32))>| {
-                if faces.is_empty() {
-                    return;
-                }
-                let (saved_o, saved_org) = (p.opacity, p.origin);
-                // Pass 1: icon keys (keeps ShapeAtlas bound right after key backgrounds).
-                // Pass 2: single-char keys (Font 28 Regular).
-                // Pass 3: word keys (Font 22 Bold).
-                for pass in 0..3u8 {
-                    for &(k, states, opacity, origin) in faces.iter() {
-                        let n = &layout.nodes[k];
-                        let Widget::Key { face, accent, active: key_active } = &n.el.widget else { continue };
-                        let bucket = match face {
-                            crate::element::KeyFace::Icon(_) => 0,
-                            crate::element::KeyFace::Text(t) if t.chars().count() == 1 => 1,
-                            crate::element::KeyFace::Text(_) => 2,
-                        };
-                        if bucket != pass {
-                            continue;
-                        }
-                        let want_clip = (n.clip != screen).then_some(n.clip);
-                        set_clip(p, active, want_clip);
-                        p.opacity = opacity;
-                        p.origin = origin;
-                        crate::widgets::key_face(p, n.rect, face, *accent, *key_active, &states);
+        let flush_key_faces = |p: &mut Painter, active: &mut Option<Rect>, faces: &mut Vec<KeyFaceItem>| {
+            if faces.is_empty() {
+                return;
+            }
+            let (saved_o, saved_org) = (p.opacity, p.origin);
+            // Pass 1: icon keys (keeps ShapeAtlas bound right after key backgrounds).
+            // Pass 2: single-char keys (Font 28 Regular).
+            // Pass 3: word keys (Font 22 Bold).
+            for pass in 0..3u8 {
+                for &(k, states, opacity, origin, want_clip) in faces.iter() {
+                    let n = &layout.nodes[k];
+                    let Widget::Key { face, accent, active: key_active } = &n.el.widget else { continue };
+                    let bucket = match face {
+                        crate::element::KeyFace::Icon(_) => 0,
+                        crate::element::KeyFace::Text(t) if t.chars().count() == 1 => 1,
+                        crate::element::KeyFace::Text(_) => 2,
+                    };
+                    if bucket != pass {
+                        continue;
                     }
+                    set_clip(p, active, want_clip);
+                    p.opacity = opacity;
+                    p.origin = origin;
+                    crate::widgets::key_face(p, n.rect, face, *accent, *key_active, &states);
                 }
-                p.opacity = saved_o;
-                p.origin = saved_org;
-                faces.clear();
-            };
+            }
+            p.opacity = saved_o;
+            p.origin = saved_org;
+            faces.clear();
+        };
         // A focused leaf is drawn after its siblings so its ring is on top; a
         // focused container is drawn in place, under its children, and only
         // its ring waits (`ring_only`).
         let draw_node = |p: &mut Painter,
                          active: &mut Option<Rect>,
-                         faces: &mut Vec<(usize, States, f32, (f32, f32))>,
+                         faces: &mut Vec<KeyFaceItem>,
                          k: usize,
                          states: States,
+                         want_clip: Option<Rect>,
                          ring_only: bool| {
             let n = &layout.nodes[k];
             let container = n.end > k + 1;
@@ -1479,12 +1495,11 @@ impl Runtime {
             if !draws_widget && !draws_ring {
                 return;
             }
-            let want_clip = (n.clip != screen).then_some(n.clip);
             set_clip(p, active, want_clip);
             if draws_widget {
                 if let Widget::Key { face, accent, active: key_active } = &n.el.widget {
                     crate::widgets::key_bg(p, n.rect, face, *accent, *key_active, &states);
-                    faces.push((k, states, p.opacity, p.origin));
+                    faces.push((k, states, p.opacity, p.origin, want_clip));
                     return;
                 }
                 if matches!(n.el.widget, Widget::Scrim) {
@@ -1513,13 +1528,16 @@ impl Runtime {
                 p.opacity = o;
                 p.origin = origin;
             }
+            while clip_stack.last().is_some_and(|(end, _)| *end <= i) {
+                clip_stack.pop();
+            }
             if disabled_until.is_some_and(|end| end <= i) {
                 disabled_until = None;
             }
             let n = &layout.nodes[i];
             if n.el.layer != Layer::Normal {
-                if let Some((k, s)) = deferred.take() {
-                    draw_node(p, &mut active_clip, &mut key_faces, k, s, layout.nodes[k].end > k + 1);
+                if let Some((k, s, c)) = deferred.take() {
+                    draw_node(p, &mut active_clip, &mut key_faces, k, s, c, layout.nodes[k].end > k + 1);
                 }
                 flush_key_faces(p, &mut active_clip, &mut key_faces);
             }
@@ -1563,8 +1581,8 @@ impl Runtime {
                 disabled_until = Some(n.end);
             }
             let states = self.states(layout, i, disabled_until.is_some(), now);
+            let want_clip = clip_stack.last().map(|&(_, r)| r);
             if matches!(n.el.widget, Widget::Carousel { .. }) {
-                let want_clip = (n.clip != screen).then_some(n.clip);
                 set_clip(p, &mut active_clip, want_clip);
                 self.draw_carousel(p, layout, i, states, now, status, hints, swap_ab);
                 i = n.end;
@@ -1572,16 +1590,21 @@ impl Runtime {
             }
             if Some(i) == focus && states.focused {
                 if n.end > i + 1 {
-                    draw_node(p, &mut active_clip, &mut key_faces, i, states, false);
+                    draw_node(p, &mut active_clip, &mut key_faces, i, states, want_clip, false);
                 }
-                deferred = Some((i, states));
+                deferred = Some((i, states, want_clip));
             } else {
-                draw_node(p, &mut active_clip, &mut key_faces, i, states, false);
+                draw_node(p, &mut active_clip, &mut key_faces, i, states, want_clip, false);
+            }
+            if n.el.scroll {
+                if let Some(child_clip) = next_scroll_clip(want_clip, n.rect, p.origin, screen_clip) {
+                    clip_stack.push((n.end, child_clip));
+                }
             }
             i += 1;
         }
-        if let Some((k, s)) = deferred.take() {
-            draw_node(p, &mut active_clip, &mut key_faces, k, s, layout.nodes[k].end > k + 1);
+        if let Some((k, s, c)) = deferred.take() {
+            draw_node(p, &mut active_clip, &mut key_faces, k, s, c, layout.nodes[k].end > k + 1);
         }
         flush_key_faces(p, &mut active_clip, &mut key_faces);
         set_clip(p, &mut active_clip, None);
@@ -2812,5 +2835,58 @@ mod tests {
         let lv3_margin = widget_paint_margin(&lv3, &theme).unwrap();
         assert!(lv3_margin >= theme.elevation.level(3).spread * 1.35, "covers level-3 shadow reach");
         assert_eq!(widget_paint_margin(&Widget::Custom(std::rc::Rc::new(|_, _, _| {})), &theme), None);
+    }
+
+    #[test]
+    fn carousel_card_clip_is_offset_once_into_card_target() {
+        use crate::element::Size;
+        use crate::geom::Insets;
+        let mut scroller: Element<Msg> = column([text("row")]).height(Size::Fixed(80.0));
+        scroller.scroll = true;
+        let card_el: Element<Msg> = crate::widgets::card(scroller).width(Size::Fixed(200.0)).height(Size::Fixed(120.0));
+        let cards =
+            vec![crate::widgets::card(text("first")).width(Size::Fixed(200.0)).height(Size::Fixed(120.0)), card_el];
+        let page: Element<Msg> =
+            column([carousel(0, cards, Msg::Tab)]).padding(Insets { top: 40.0, right: 0.0, bottom: 0.0, left: 120.0 });
+        let l = lay(&page, 960.0, 720.0);
+        let scroll_idx = l.nodes.iter().position(|n| n.el.scroll).expect("scroller node");
+        let root =
+            l.ancestry(scroll_idx).skip(1).find(|&k| l.nodes[k].rect.w >= 199.0 && l.nodes[k].rect.h >= 119.0).unwrap();
+        let child_idx = scroll_idx + 1;
+        let card_rect = l.nodes[root].rect;
+        assert!(card_rect.x > 0.0 || card_rect.y > 0.0, "card must sit at a nonzero layout origin: {card_rect:?}");
+
+        let clip = card_clip(&l, root, child_idx).expect("scroller produces a clip");
+        let origin = (CARD_PAD - card_rect.x, CARD_PAD - card_rect.y);
+        let target_clip = crate::paint::combine_clip(None, clip, origin);
+        assert!(
+            target_clip.x >= CARD_PAD - 0.5 && target_clip.right() <= CARD_PAD + card_rect.w + 0.5,
+            "{target_clip:?}"
+        );
+        assert!(
+            target_clip.y >= CARD_PAD - 0.5 && target_clip.bottom() <= CARD_PAD + card_rect.h + 0.5,
+            "{target_clip:?}"
+        );
+        assert!(!target_clip.is_empty());
+    }
+
+    #[test]
+    fn scroll_clips_track_each_clipping_ancestors_origin() {
+        let screen = Rect::new(0.0, 0.0, 640.0, 480.0);
+        // Stationary scroller: a descendant's `.appear()` slide does not alter the captured clip.
+        let viewport = Rect::new(0.0, 44.0, 400.0, 200.0);
+        let captured = next_scroll_clip(None, viewport, (0.0, 0.0), screen);
+        assert_eq!(captured, Some(viewport));
+
+        // A scroller inside a sliding `.appear()` container moves with that container's origin.
+        let slid = next_scroll_clip(None, viewport, (0.0, 24.0), screen);
+        assert_eq!(slid, Some(Rect::new(0.0, 68.0, 400.0, 200.0)));
+
+        // An inner scroller that slides inside a stationary outer scroller intersects in target space.
+        let inner = next_scroll_clip(captured, Rect::new(10.0, 180.0, 300.0, 120.0), (0.0, 24.0), screen);
+        assert_eq!(inner, Some(Rect::new(10.0, 204.0, 300.0, 40.0)));
+
+        // Full-screen unshifted scroller skips the redundant scissor.
+        assert_eq!(next_scroll_clip(None, screen, (0.0, 0.0), screen), None);
     }
 }
