@@ -1166,15 +1166,16 @@ impl Runtime {
                 if matches!(n.el.widget, Widget::None) {
                     continue;
                 }
-                let want = clip.map(|cl| cl.offset(origin.0, origin.1));
-                if active_clip != want {
+                // `paint_target_cached` sets `p.origin = origin`, and `push_clip`
+                // translates by `p.origin`, so pass the layout-space clip directly.
+                if active_clip != clip {
                     if active_clip.is_some() {
                         p.pop_clip();
                     }
-                    if let Some(cl) = want {
+                    if let Some(cl) = clip {
                         p.push_clip(cl);
                     }
-                    active_clip = want;
+                    active_clip = clip;
                 }
                 // Disabled cards and their parts are drawn disabled.
                 let disabled = carousel_disabled
@@ -1418,7 +1419,8 @@ impl Runtime {
         // every child.
         let mut active_clip: Option<Rect> = None;
         let set_clip = |p: &mut Painter, active: &mut Option<Rect>, want: Option<Rect>| {
-            if *active == want {
+            let target = want.map(|r| r.offset(p.origin.0, p.origin.1));
+            if *active == target {
                 return;
             }
             if active.is_some() {
@@ -1427,7 +1429,7 @@ impl Runtime {
             if let Some(r) = want {
                 p.push_clip(r);
             }
-            *active = want;
+            *active = target;
         };
         let flush_key_faces =
             |p: &mut Painter, active: &mut Option<Rect>, faces: &mut Vec<(usize, States, f32, (f32, f32))>| {
@@ -1451,9 +1453,9 @@ impl Runtime {
                             continue;
                         }
                         let want_clip = (n.clip != screen).then_some(n.clip);
-                        set_clip(p, active, want_clip);
                         p.opacity = opacity;
                         p.origin = origin;
+                        set_clip(p, active, want_clip);
                         crate::widgets::key_face(p, n.rect, face, *accent, *key_active, &states);
                     }
                 }
@@ -2812,5 +2814,38 @@ mod tests {
         let lv3_margin = widget_paint_margin(&lv3, &theme).unwrap();
         assert!(lv3_margin >= theme.elevation.level(3).spread * 1.35, "covers level-3 shadow reach");
         assert_eq!(widget_paint_margin(&Widget::Custom(std::rc::Rc::new(|_, _, _| {})), &theme), None);
+    }
+
+    #[test]
+    fn carousel_card_clip_is_offset_once_into_card_target() {
+        use crate::element::Size;
+        use crate::geom::Insets;
+        let mut scroller: Element<Msg> = column([text("row")]).height(Size::Fixed(80.0));
+        scroller.scroll = true;
+        let card_el: Element<Msg> = crate::widgets::card(scroller).width(Size::Fixed(200.0)).height(Size::Fixed(120.0));
+        let cards =
+            vec![crate::widgets::card(text("first")).width(Size::Fixed(200.0)).height(Size::Fixed(120.0)), card_el];
+        let page: Element<Msg> =
+            column([carousel(0, cards, Msg::Tab)]).padding(Insets { top: 40.0, right: 0.0, bottom: 0.0, left: 120.0 });
+        let l = lay(&page, 960.0, 720.0);
+        let scroll_idx = l.nodes.iter().position(|n| n.el.scroll).expect("scroller node");
+        let root =
+            l.ancestry(scroll_idx).skip(1).find(|&k| l.nodes[k].rect.w >= 199.0 && l.nodes[k].rect.h >= 119.0).unwrap();
+        let child_idx = scroll_idx + 1;
+        let card_rect = l.nodes[root].rect;
+        assert!(card_rect.x > 0.0 || card_rect.y > 0.0, "card must sit at a nonzero layout origin: {card_rect:?}");
+
+        let clip = card_clip(&l, root, child_idx).expect("scroller produces a clip");
+        let origin = (CARD_PAD - card_rect.x, CARD_PAD - card_rect.y);
+        let target_clip = crate::paint::combine_clip(None, clip, origin);
+        assert!(
+            target_clip.x >= CARD_PAD - 0.5 && target_clip.right() <= CARD_PAD + card_rect.w + 0.5,
+            "{target_clip:?}"
+        );
+        assert!(
+            target_clip.y >= CARD_PAD - 0.5 && target_clip.bottom() <= CARD_PAD + card_rect.h + 0.5,
+            "{target_clip:?}"
+        );
+        assert!(!target_clip.is_empty());
     }
 }

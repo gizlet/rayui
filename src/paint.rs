@@ -1805,7 +1805,11 @@ impl Drop for Target {
 }
 
 /// Translates `r` by `origin` into target space and intersects it with `outer`.
-fn combine_clip(outer: Option<crate::geom::Rect>, r: crate::geom::Rect, origin: (f32, f32)) -> crate::geom::Rect {
+pub(crate) fn combine_clip(
+    outer: Option<crate::geom::Rect>,
+    r: crate::geom::Rect,
+    origin: (f32, f32),
+) -> crate::geom::Rect {
     let r = r.offset(origin.0, origin.1);
     match outer {
         Some(outer) => outer.intersect(&r),
