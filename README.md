@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.7.0" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.8.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -80,7 +80,11 @@ Gizlet Sans also carries [Phosphor](https://phosphoricons.com/)'s icons at the c
 
 ### Frosted glass
 
-Self-drawn apps can put bars, panels and dialogs on frosted glass that shows the page under them, blurred. Before `BeginDrawing()`, and after painting any off-screen pictures the page uses, paint the page with `painter.paint_backdrop(sig, |p| …)`, or between `painter.begin_backdrop(sig)` and `painter.end_backdrop()` when the code that draws it needs the painter from your own struct. rayui paints it into a picture the size of the screen, shrinks that to a quarter and blurs it, all before the frame starts, so a tile-based GPU like the handhelds' Mali never switches render targets mid-frame. In the frame, `painter.backdrop(blur, dim)` lays the page down in one opaque pass, from sharp (`blur` 0) to frosted (1) and darkened by `dim`, in place of drawing it; then `painter.frosted(x, y, w, h, radius, tint)` puts the blurred page under each bar or panel with `tint` over it. Pass the same `sig` while the page stays the same, and neither the page nor its blur is painted again. Where the GPU has no shaders, the page shows sharp and the glass is its tint.
+Self-drawn apps can put bars, panels and dialogs on frosted glass that shows the page under them, blurred. Before `BeginDrawing()`, and after painting any off-screen pictures the page uses, paint the page with `painter.paint_backdrop(sig, |p| …)`, or between `painter.begin_backdrop(sig)` and `painter.end_backdrop()` when the code that draws it needs the painter from your own struct. rayui paints it into a picture the size of the screen, shrinks that to a quarter and blurs it, all before the frame starts, so a tile-based GPU like the handhelds' Mali never switches render targets mid-frame. In the frame, `painter.backdrop(blur, veil)` lays the page down in one opaque pass, from sharp (`blur` 0) to frosted (1), under `veil` as much as its alpha says (black to darken it in a dark theme, white to lighten it in a light one), in place of drawing it; then `painter.frosted(x, y, w, h, radius, tint)` puts the blurred page under each bar or panel with `tint` over it. Pass the same `sig` while the page stays the same, and neither the page nor its blur is painted again. Where the GPU has no shaders, the page shows sharp and the glass is its tint.
+
+### Sounds
+
+The interface sounds are synthesized when the audio device first opens, so apps ship no sound files: small glass bells, wooden taps and bubbles in one pentatonic scale, in stereo, each voice placed left or right in a little room. The runtime plays `Sfx::Move` as the focus moves, `Confirm` and `Back`, `On` and `Off` as a switch or check box is pressed, `Tab` on L and R, and `Edge` when nothing more is that way. Self-drawn apps play any of them, `Open`, `Close` and `Launch` too, with `Player::play`, or with `Player::play_at` to pan them from -1 (left) to 1 (right), so a sound comes from where the focus is. `cargo run --example sounds -- DIR` writes them all as WAV files.
 
 ### Raw controls
 

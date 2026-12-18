@@ -50,15 +50,16 @@ void main() {
 }
 ";
 
-/// The page, blurred by `amount.x` and darkened by `amount.y`.
+/// The page, blurred by `amount.x` and covered by the color `veil` by `amount.y`.
 const SHOW_FS: &str = r"
 uniform sampler2D texture0;
 uniform sampler2D texture1;
 uniform vec2 amount;
+uniform vec4 veil;
 void main() {
     vec3 sharp = TEX(texture0, fragTexCoord).rgb;
     vec3 soft = TEX(texture1, fragTexCoord).rgb;
-    OUT = vec4(mix(sharp, soft, amount.x) * (1.0 - amount.y), 1.0);
+    OUT = vec4(mix(mix(sharp, soft, amount.x), veil.rgb, amount.y), 1.0);
 }
 ";
 
@@ -86,7 +87,7 @@ void main() {
 const PROGRAMS: [(&str, &[&CStr]); 4] = [
     (SHRINK_FS, &[c"texel"]),
     (BLUR_FS, &[c"blurStep"]),
-    (SHOW_FS, &[c"texture1", c"amount"]),
+    (SHOW_FS, &[c"texture1", c"amount", c"veil"]),
     (FROST_FS, &[c"rect", c"shape", c"tint"]),
 ];
 
@@ -331,15 +332,18 @@ impl Painter {
     }
 
     /// Lays the page from [`Painter::paint_backdrop`] over the whole screen,
-    /// blurred by `blur` (0 sharp, 1 frosted) and darkened by `dim` (0 to 1),
-    /// in one opaque pass: draw it first in the frame, in place of the page.
-    /// The opacity and the origin do not apply.
-    pub fn backdrop(&self, blur: f32, dim: f32) {
+    /// blurred by `blur` (0 sharp, 1 frosted) and under `veil` as much as its
+    /// alpha says: black darkens it for a dark theme, white lightens it for a
+    /// light one. One opaque pass: draw it first in the frame, in place of
+    /// the page. The opacity and the origin do not apply.
+    pub fn backdrop(&self, blur: f32, veil: Color) {
         // Not while the page is being painted: it would be drawn into itself.
         let Some(b) = self.backdrop.as_ref().filter(|b| b.painting.is_none()) else { return };
-        let (blur, dim) = (blur.clamp(0.0, 1.0), dim.clamp(0.0, 1.0));
+        let blur = blur.clamp(0.0, 1.0);
+        let unit = |v: u8| v as f32 / 255.0;
+        let strength = unit(veil.a);
         let (sw, sh) = unsafe { (ffi::GetScreenWidth() as f32, ffi::GetScreenHeight() as f32) };
-        let show = b.shaders.as_ref().map(|s| &s.show).filter(|_| blur > 0.001 || dim > 0.001);
+        let show = b.shaders.as_ref().map(|s| &s.show).filter(|_| blur > 0.001 || strength > 0.001);
         unsafe {
             ffi::rlDrawRenderBatchActive();
             ffi::rlDisableColorBlend();
@@ -347,7 +351,8 @@ impl Painter {
                 ffi::BeginShaderMode(show.shader);
                 // The blurred page goes to the second texture unit for this draw.
                 ffi::SetShaderValueTexture(show.shader, show.locs[0], b.soft.rt.texture);
-                show.set(1, &[blur, dim]);
+                show.set(1, &[blur, strength]);
+                show.set(2, &[unit(veil.r), unit(veil.g), unit(veil.b), 1.0]);
             }
             upright(b.page.rt.texture, sw, sh);
             if show.is_some() {
@@ -355,9 +360,8 @@ impl Painter {
             }
             ffi::rlDrawRenderBatchActive();
             ffi::rlEnableColorBlend();
-            if b.shaders.is_none() && dim > 0.001 {
-                let shade = Color { r: 0, g: 0, b: 0, a: (dim * 255.0).round() as u8 };
-                ffi::DrawRectangleRec(Rectangle { x: 0.0, y: 0.0, width: sw, height: sh }, shade);
+            if b.shaders.is_none() && strength > 0.001 {
+                ffi::DrawRectangleRec(Rectangle { x: 0.0, y: 0.0, width: sw, height: sh }, veil);
             }
         }
     }
