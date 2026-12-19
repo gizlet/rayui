@@ -1,10 +1,10 @@
 //! Interface sounds: short stereo sounds synthesized here (see `synth.rs`)
 //! and played through raylib's audio device, so apps ship no sound files.
 //!
-//! They are small, bright and musical, like a game console's: glass bells,
-//! wooden taps and bubbles in one pentatonic scale, each placed left or
-//! right, in a little room. [`Player::play_at`] also pans a whole sound, so
-//! it can come from where the focus is on the screen.
+//! They are warm, mid-range and tactile, like a game console's: felt-mallet
+//! marimbas, wooden taps, rounded bubbles and button thocks in one pentatonic
+//! scale, each placed left or right, in a small wooden room. [`Player::play_at`]
+//! also pans a whole sound, so it can come from where the focus is on the screen.
 //!
 //! [`Player`] can also stream one looping background music track from memory
 //! ([`Player::play_music`], [`Player::set_music_volume`], [`Player::stop_music`])
@@ -27,27 +27,27 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sfx {
-    /// The focus moved: a small glass tick.
+    /// The focus moved: a crisp, warm wooden tap.
     Move,
-    /// Something was chosen: two bells rising.
+    /// Something was chosen: two warm marimba notes rising a fourth.
     Confirm,
-    /// Going back: two notes falling.
+    /// Going back: two rounded notes falling.
     Back,
-    /// The volume was set: one plain bubble, played at the new level.
+    /// The volume was set: one full mid-range bubble, played at the new level.
     Volume,
-    /// A panel, menu or page opened: a bubble rising with a rush of air.
+    /// A panel, menu or page opened: a rising bubble and warm marimba with soft air.
     Open,
-    /// A panel, menu or page closed: the same falling.
+    /// A panel, menu or page closed: the same falling into a soft wooden settle.
     Close,
-    /// A switch turned on: two taps rising.
+    /// A switch turned on: two woody taps snapping upward.
     On,
-    /// A switch turned off: two taps falling.
+    /// A switch turned off: two woody taps snapping downward.
     Off,
-    /// Nothing more that way: a low knock.
+    /// Nothing more that way: a cushioned low-mid knock.
     Edge,
-    /// A tab or section changed, as with L and R: a flick and a tap.
+    /// A tab or section changed, as with L and R: a brisk flick and wooden fifth.
     Tab,
-    /// A game or app is starting: an arpeggio and a shimmer.
+    /// A game or app is starting: a warm rising chord over a soft bass cushion.
     Launch,
 }
 
