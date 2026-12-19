@@ -436,11 +436,17 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
                     raw_tokens.push((ws, idx));
                 }
                 let end = idx + c.len_utf8();
-                match raw_tokens.last_mut() {
-                    // Chinese and Japanese punctuation never starts a line: it
-                    // goes with what comes before it, to the next line if need be.
-                    Some(last) if closes_cjk(c) && last.1 == idx => last.1 = end,
-                    _ => raw_tokens.push((idx, end)),
+                if closes_cjk(c) && raw_tokens.last().is_some_and(|last| last.1 == idx) {
+                    while raw_tokens.len() >= 2
+                        && para[raw_tokens.last().unwrap().0..raw_tokens.last().unwrap().1]
+                            .chars()
+                            .all(char::is_whitespace)
+                    {
+                        raw_tokens.pop();
+                    }
+                    raw_tokens.last_mut().unwrap().1 = end;
+                } else {
+                    raw_tokens.push((idx, end));
                 }
             }
         }
@@ -458,12 +464,22 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
             }
             let mut sub_start = ts;
             let mut sub_end = ts;
+            let mut last_non_close = ts;
             for (rel, c) in tok.char_indices() {
                 let abs_start = ts + rel;
                 let abs_end = abs_start + c.len_utf8();
                 if sub_end > sub_start && m.text_width(&para[sub_start..abs_end], size, weight) > max_w {
-                    pieces.push((sub_start, sub_end));
-                    sub_start = abs_start;
+                    if closes_cjk(c) && last_non_close > sub_start {
+                        pieces.push((sub_start, last_non_close));
+                        sub_start = last_non_close;
+                    } else {
+                        pieces.push((sub_start, sub_end));
+                        sub_start = abs_start;
+                    }
+                    last_non_close = sub_start;
+                }
+                if !closes_cjk(c) && !c.is_whitespace() {
+                    last_non_close = abs_start;
                 }
                 sub_end = abs_end;
             }
@@ -472,10 +488,22 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
             }
         }
 
+        let para_start = lines.len();
         let mut line: Option<(usize, usize)> = None;
         for &(ts, te) in &pieces {
             match line {
-                None => line = Some((ts, te)),
+                None => {
+                    if lines.len() > para_start {
+                        let tok = &para[ts..te];
+                        let trimmed = tok.trim_start();
+                        if !trimmed.is_empty() {
+                            let skip = tok.len() - trimmed.len();
+                            line = Some((ts + skip, te));
+                        }
+                    } else {
+                        line = Some((ts, te));
+                    }
+                }
                 Some((ls, le)) => {
                     if m.text_width(para[ls..te].trim_end(), size, weight) > max_w {
                         lines.push(para[ls..le].trim_end().to_string());
@@ -495,7 +523,7 @@ pub fn wrap(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weig
         }
         if let Some((ls, le)) = line {
             lines.push(para[ls..le].trim_end().to_string());
-        } else {
+        } else if lines.len() == para_start {
             lines.push(String::new());
         }
     }
@@ -1888,6 +1916,19 @@ mod tests {
         assert_eq!(lines, ["一二三", "四，五六"]);
         let lines = wrap(&mut Mono, "好的。」再见", 15.0, 10.0, Weight::Regular);
         assert!(lines.iter().all(|l| !l.starts_with(['。', '」'])), "{lines:?}");
+        // Overlong tokens and space-preceded CJK closing punctuation must not orphan punctuation.
+        let lines = wrap(&mut Mono, "abcdef，", 30.0, 10.0, Weight::Regular);
+        assert_eq!(lines, ["abcde", "f，"]);
+        let lines = wrap(&mut Mono, "hello ，world", 30.0, 10.0, Weight::Regular);
+        assert!(lines.iter().all(|l| !l.starts_with('，')), "{lines:?}");
+        // Overflowing token followed by whitespace must not emit phantom blank lines.
+        let lines = wrap(&mut Mono, "好 ", 2.0, 10.0, Weight::Regular);
+        assert_eq!(lines, ["好"]);
+        let lines = wrap(&mut Mono, "好  世", 2.0, 10.0, Weight::Regular);
+        assert_eq!(lines, ["好", "世"]);
+        // Explicit empty paragraphs still stay blank.
+        let lines = wrap(&mut Mono, "a\n\nb", 40.0, 10.0, Weight::Regular);
+        assert_eq!(lines, ["a", "", "b"]);
     }
 
     #[test]

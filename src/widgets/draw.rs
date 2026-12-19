@@ -71,10 +71,12 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             let lines = if *wrap {
                 p.wrap(text, r.w + 0.5, st.size, st.weight)
             } else {
-                vec![p.fit(text, r.w + 0.5, st.size, st.weight)]
+                text.split('\n').map(|line| p.fit(line, r.w + 0.5, st.size, st.weight)).collect()
             };
+            let block_h = lh * lines.len().max(1) as f32;
+            let y0 = if !*wrap && r.h > block_h { r.y + (r.h - block_h) * 0.5 } else { r.y };
             for (i, line) in lines.iter().enumerate() {
-                let cy = r.y + lh * (i as f32 + 0.5);
+                let cy = y0 + lh * (i as f32 + 0.5);
                 match align {
                     Align::Start => p.text_mid(line, r.x, cy, st.size, st.weight, col),
                     Align::Center => p.text_center(line, r.cx(), cy, st.size, st.weight, col),
@@ -105,7 +107,8 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         Widget::Section(label) => {
             let st = p.theme.text(Type::Label);
             let pad = p.theme.density.padding * 0.2;
-            p.text_mid(label, r.x + pad, r.bottom() - st.size * 1.1, st.size, Weight::Bold, c.on_surface_variant);
+            let label = p.fit(label, (r.w - pad * 2.0).max(0.0), st.size, Weight::Bold);
+            p.text_mid(&label, r.x + pad, r.bottom() - st.size * 1.1, st.size, Weight::Bold, c.on_surface_variant);
         }
         Widget::Switch(_) => {
             let (sw, sh) = (60.0, 34.0);
@@ -115,11 +118,14 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             }
             switch(p, x, r.cy(), cx.anim, s);
         }
-        Widget::Slider { value } => slider(p, r.x + 14.0, r.cy(), r.w - 28.0, *value, s),
+        Widget::Slider { value } => slider(p, r.x + 22.0, r.cy(), (r.w - 44.0).max(0.0), *value, s),
         Widget::Progress { value, role } => {
             let h = r.h.min(14.0);
             p.rect(r.x, r.cy() - h / 2.0, r.w, h, h / 2.0, alpha(c.outline, 0.9));
-            p.rect(r.x, r.cy() - h / 2.0, (r.w * value).max(h), h, h / 2.0, c.role(*role));
+            if *value > 0.0 && r.w > 0.0 {
+                let fill_w = (r.w * value).max(h).min(r.w);
+                p.rect(r.x, r.cy() - h / 2.0, fill_w, h, h / 2.0, c.role(*role));
+            }
         }
         Widget::Spinner => icons::spinner(p, r.cx(), r.cy(), r.w.min(r.h) * 0.4, 4.0, c.primary),
         Widget::Tile { title, subtitle, color, icon, badge, image } => {
@@ -144,11 +150,12 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             p.outline(r.x, r.y, r.w, block, radius, 1.5, alpha(c.outline, 0.7));
             let lh = line_height(&p.theme, Type::BodyStrong);
             let st = p.theme.text(Type::BodyStrong);
-            let name = p.fit(label, r.w, st.size, st.weight);
-            p.text_mid(&name, r.x + 2.0, r.y + block + lh * 0.55, st.size, st.weight, c.on_surface);
+            let text_w = (r.w - 4.0).max(0.0);
+            let name = p.fit(label, text_w, st.size, st.weight);
+            p.text_mid(&name, r.x + 2.0, r.y + block + lh * 0.5, st.size, st.weight, c.on_surface);
             let cap = p.theme.text(Type::Caption);
-            let detail = p.fit(detail, r.w, cap.size, cap.weight);
-            p.text_mid(&detail, r.x + 2.0, r.y + block + lh * 1.45, cap.size, cap.weight, c.on_surface_variant);
+            let detail = p.fit(detail, text_w, cap.size, cap.weight);
+            p.text_mid(&detail, r.x + 2.0, r.y + block + lh * 1.5, cap.size, cap.weight, c.on_surface_variant);
         }
         Widget::Divider => p.rect(r.x, r.cy() - 0.75, r.w, 1.5, 0.0, mix(c.outline, c.background_bottom, 0.2)),
         Widget::Key { face, accent, active } => key(p, r, face, *accent, *active, s),
@@ -161,13 +168,15 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             let st = p.theme.text(Type::Body);
             let pad = p.theme.density.padding;
             let shown = if *masked { "•".repeat(text.chars().count()) } else { text.clone() };
+            let max_tw = (r.w - pad * 2.0).max(0.0);
             let tw = if shown.is_empty() {
-                p.text_mid(placeholder, r.x + pad, r.cy(), st.size, st.weight, c.faint);
+                let ph = p.fit(placeholder, max_tw, st.size, st.weight);
+                p.text_mid(&ph, r.x + pad, r.cy(), st.size, st.weight, c.faint);
                 0.0
             } else {
                 // The end of long text stays in view, where the typing happens.
                 let mut visible = shown.clone();
-                while p.measure(&visible, st.size, st.weight) > r.w - pad * 2.0 - 6.0 && !visible.is_empty() {
+                while p.measure(&visible, st.size, st.weight) > (max_tw - 6.0).max(0.0) && !visible.is_empty() {
                     visible.remove(0);
                 }
                 p.text_mid(&visible, r.x + pad, r.cy(), st.size, st.weight, c.on_surface)
@@ -178,11 +187,14 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::Toast(t) => {
             let radius = r.h / 2.0;
+            let pad = p.theme.density.padding;
+            let lead = 24.0;
             p.shadow(r.x, r.y, r.w, r.h, radius, 14.0, 1.0);
             p.rect(r.x, r.y, r.w, r.h, radius, c.surface_variant);
-            p.circle(r.x + r.h / 2.0 + 4.0, r.cy(), 6.0, c.primary);
+            p.circle(r.x + pad + 6.0, r.cy(), 6.0, c.primary);
             let st = p.theme.text(Type::Body);
-            p.text_mid(t, r.x + r.h / 2.0 + 22.0, r.cy(), st.size, st.weight, c.on_surface);
+            let shown = p.fit(t, (r.w - pad * 2.0 - lead).max(0.0), st.size, st.weight);
+            p.text_mid(&shown, r.x + pad + lead, r.cy(), st.size, st.weight, c.on_surface);
         }
         Widget::StatusBar => status_bar(p, r, cx.status),
         Widget::HintBar => hint_bar(p, r, cx),
@@ -240,7 +252,8 @@ fn button(
     let bw = badge.map_or(0.0, |b| badge_width(p, b) + 8.0);
     // The button was sized for the label; leave slack so rounding between
     // measuring and drawing never shortens it. The group stays centred.
-    let label = p.fit(label, (r.w - r.h * 0.6 - iw - bw).max(0.0), st.size, st.weight);
+    let pad_x = (r.h * 0.6).min(p.theme.density.padding * 2.0);
+    let label = p.fit(label, (r.w - pad_x - iw - bw).max(0.0), st.size, st.weight);
     let lw = p.measure(&label, st.size, st.weight);
     let x = r.cx() - (iw + lw + bw) / 2.0;
     if let Some(i) = icon {
@@ -344,6 +357,7 @@ fn switch(p: &Painter, x: f32, cy: f32, t: f32, s: &States) {
 }
 
 fn slider(p: &mut Painter, x: f32, cy: f32, w: f32, v: f32, s: &States) {
+    let w = w.max(0.0);
     let c = p.colors();
     p.rect(x, cy - 4.0, w, 8.0, 4.0, alpha(c.outline, 0.9));
     p.rect(x, cy - 4.0, w * v, 8.0, 4.0, disabled(p, c.primary, s));
@@ -395,16 +409,37 @@ fn list_row(
     let body = p.theme.text(Type::Body);
     let cap = p.theme.text(Type::Caption);
     let text_c = disabled(p, accent.unwrap_or(c.on_surface), s);
-    // The trailing control's width, so the label stops short of it.
+    // The trailing control's visual width from `right`, so the badge and label stop cleanly short of it.
+    let value_max = (r.w * 0.45).max(0.0);
+    let slider_text_max = (r.w * 0.18).clamp(48.0, 120.0);
+    let slider_fit = match trailing {
+        Trailing::Slider(_, Some(t)) => Some(p.fit(t, slider_text_max, cap.size + 2.0, Weight::Regular)),
+        _ => None,
+    };
+    let choice_fit = match trailing {
+        Trailing::Choice(v) => Some(p.fit(v, value_max, body.size, Weight::Bold)),
+        _ => None,
+    };
     let tw = match trailing {
         Trailing::None => 0.0,
-        Trailing::Chevron | Trailing::Check(_) | Trailing::Radio(_) | Trailing::Spinner => 40.0,
-        Trailing::Switch(_) => 76.0,
-        Trailing::Slider(..) => (r.w * 0.42).min(340.0) + 90.0,
-        Trailing::Value(v) | Trailing::Choice(v) => p.measure(v, body.size, Weight::Bold).min(r.w * 0.45) + 50.0,
+        Trailing::Chevron => 18.0,
+        Trailing::Check(_) | Trailing::Radio(_) | Trailing::Spinner => 24.0,
+        Trailing::Switch(_) => 60.0,
+        Trailing::Slider(..) => {
+            let bw = (r.w * 0.42).min(340.0);
+            let label_w = slider_fit.as_deref().map_or(12.0, |t| p.measure(t, cap.size + 2.0, Weight::Regular) + 22.0);
+            bw + label_w
+        }
+        Trailing::Value(v) => p.measure(v, body.size, body.weight).min(value_max),
+        Trailing::Choice(_) => {
+            let vw = choice_fit.as_deref().map_or(0.0, |v| p.measure(v, body.size, Weight::Bold));
+            vw + 44.0
+        }
     };
-    let bw = badge.map_or(0.0, |b| badge_width(p, b) + if tw > 0.0 { 12.0 } else { 0.0 });
-    let label_w = (right - lx - tw - bw - if bw > 0.0 { 12.0 } else { 0.0 }).max(40.0);
+    let trailing_gap = if tw > 0.0 { 16.0 } else { 0.0 };
+    let bw = badge.map_or(0.0, |b| badge_width(p, b) + 12.0);
+    let badge_gap = if badge.is_some() && tw > 0.0 { 12.0 } else { trailing_gap };
+    let label_w = (right - lx - tw - bw - badge_gap).max(40.0);
     let (label_cy, detail_cy) = match detail {
         Some(_) => (cy - cap.size * 0.62, cy + body.size * 0.62),
         None => (cy, cy),
@@ -425,23 +460,24 @@ fn list_row(
         Trailing::None => {}
         Trailing::Chevron => icons::chevron(p, right - 8.0, cy, 22.0, true, alpha(c.on_surface_variant, 0.8)),
         Trailing::Value(v) => {
-            let v = p.fit(v, r.w * 0.45, body.size, body.weight);
+            let v = p.fit(v, value_max, body.size, body.weight);
             p.text_right(&v, right, cy, body.size, body.weight, disabled(p, c.on_surface_variant, s));
         }
         Trailing::Switch(_) => switch(p, right - 60.0, cy, cx.anim, s),
-        Trailing::Slider(v, text) => {
+        Trailing::Slider(v, _) => {
             let bw = (r.w * 0.42).min(340.0);
             let bx = right - bw;
-            if let Some(t) = text {
+            if let Some(t) = slider_fit.as_deref() {
                 p.text_right(t, bx - 22.0, cy, cap.size + 2.0, Weight::Regular, c.on_surface_variant);
             }
-            slider(p, bx, cy, bw - 12.0, *v, s);
+            slider(p, bx, cy, (bw - 12.0).max(0.0), *v, s);
         }
-        Trailing::Choice(v) => {
+        Trailing::Choice(_) => {
+            let v = choice_fit.as_deref().unwrap_or("");
             let vw = p.measure(v, body.size, Weight::Bold);
             p.text_mid(v, right - 22.0 - vw, cy, body.size, Weight::Bold, disabled(p, c.primary, s));
             if s.focused || s.hovered {
-                icons::chevron(p, right - vw - 40.0, cy, 18.0, false, c.on_surface_variant);
+                icons::chevron(p, right - 22.0 - vw - 16.0, cy, 18.0, false, c.on_surface_variant);
                 icons::chevron(p, right - 6.0, cy, 18.0, true, c.on_surface_variant);
             }
         }
@@ -496,10 +532,13 @@ fn tile(
     let art_h = super::tile_art_height(&p.theme, r.h, subtitle.is_some());
     if let Some(tex) = cover {
         p.texture(tex, r.x, r.y, r.w, art_h, disabled(p, rgb(0xffffff), s));
-    } else {
-        p.rect(r.x, r.y, r.w, art_h, radius, disabled(p, color, s));
-        // Square off the art's lower corners where it meets the text.
-        p.rect(r.x, r.y + art_h - radius, r.w, radius, 0.0, disabled(p, color, s));
+    } else if art_h > 0.0 {
+        p.rect(r.x, r.y, r.w, art_h, radius.min(art_h * 0.5), disabled(p, color, s));
+        // Square off the art's lower corners where it meets the text, without crossing the top curve.
+        let sq = radius.min((art_h - radius).max(0.0));
+        if sq > 0.0 {
+            p.rect(r.x, r.y + art_h - sq, r.w, sq, 0.0, disabled(p, color, s));
+        }
         let glow = alpha(rgb(0xffffff), 0.12);
         p.circle_gradient(r.x + r.w * 0.8, r.y + art_h * 0.1, art_h * 0.8, glow, alpha(rgb(0xffffff), 0.0));
         if let Some(i) = icon {
@@ -510,10 +549,11 @@ fn tile(
     match badge {
         Some(Badge::Text(b)) => {
             let st = p.theme.text(Type::Caption);
-            let bw = p.measure(b, st.size, Weight::Bold) + 20.0;
+            let b = p.fit(b, (r.w - 40.0).max(0.0), st.size, Weight::Bold);
+            let bw = p.measure(&b, st.size, Weight::Bold) + 20.0;
             let (bx, by) = (r.right() - bw - 10.0, r.y + 10.0);
             p.rect(bx, by, bw, st.size + 12.0, (st.size + 12.0) / 2.0, alpha(rgb(0x000000), 0.45));
-            p.text_center(b, bx + bw / 2.0, by + (st.size + 12.0) / 2.0, st.size, Weight::Bold, rgb(0xffffff));
+            p.text_center(&b, bx + bw / 2.0, by + (st.size + 12.0) / 2.0, st.size, Weight::Bold, rgb(0xffffff));
         }
         Some(Badge::Dot) => p.circle(r.right() - 16.0, r.y + 16.0, DOT / 2.0, disabled(p, c.error, s)),
         None => {}
@@ -527,8 +567,9 @@ fn tile(
     p.text_mid(&t, r.x + pad, ty, bs.size, bs.weight, disabled(p, c.on_surface, s));
     if let Some(sub) = subtitle {
         let cap = p.theme.text(Type::Caption);
+        let cap_lh = line_height(&p.theme, Type::Caption);
         let sub = p.fit(sub, r.w - pad * 2.0, cap.size, cap.weight);
-        p.text_mid(&sub, r.x + pad, ty + lh * 0.95, cap.size, cap.weight, c.on_surface_variant);
+        p.text_mid(&sub, r.x + pad, r.y + art_h + 12.0 + lh + cap_lh / 2.0, cap.size, cap.weight, c.on_surface_variant);
     }
 }
 

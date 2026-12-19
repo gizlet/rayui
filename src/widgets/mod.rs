@@ -300,7 +300,13 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
                 let width = lines.iter().map(|l| m.text_width(l, s.size, s.weight)).fold(0.0, f32::max);
                 (width.min(max_w), lh * lines.len() as f32)
             } else {
-                (m.text_width(text, s.size, s.weight).min(max_w), lh)
+                let mut width = 0.0f32;
+                let mut count = 0usize;
+                for line in text.split('\n') {
+                    width = width.max(m.text_width(line, s.size, s.weight));
+                    count += 1;
+                }
+                (width.min(max_w), lh * count.max(1) as f32)
             }
         }
         Widget::Icon { size, .. } => (*size, *size),
@@ -351,7 +357,7 @@ pub(crate) fn intrinsic(w: &Widget, theme: &Theme, m: &mut dyn Measure, max_w: f
         Widget::Field { .. } => (max_w, d.control_height),
         Widget::Toast(t) => {
             let s = theme.text(Type::Body);
-            (m.text_width(t, s.size, s.weight) + d.padding * 2.0 + 30.0, d.control_height)
+            ((m.text_width(t, s.size, s.weight) + d.padding * 2.0 + 24.0).min(max_w), d.control_height)
         }
         Widget::None
         | Widget::Background

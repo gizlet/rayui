@@ -107,7 +107,7 @@ fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, 
         return (clamp_w(el, w), clamp_h(el, h));
     }
     let outer_w = match el.width {
-        Size::Fixed(w) => w,
+        Size::Fixed(w) => clamp_w(el, w),
         _ => max_w,
     };
     let inner_max = (outer_w - el.padding.horizontal()).max(0.0);
@@ -158,9 +158,17 @@ fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, 
             }
         }
     };
+    let pad_h = el.padding.horizontal();
     let w = match el.width {
         Size::Fixed(w) => w,
-        _ => (cw + el.padding.horizontal()).min(max_w),
+        _ => {
+            let mut w = (cw + pad_h).min(max_w);
+            // Guard against f32 rounding down so re-measuring at `w` gives `w - pad_h >= cw`.
+            if w - pad_h < cw && w < max_w {
+                w = w.next_up().min(max_w);
+            }
+            w
+        }
     };
     let h = match el.height {
         Size::Fixed(h) => h,
@@ -172,7 +180,7 @@ fn measure_uncached<M>(el: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, 
 fn measure_child<M>(c: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32) {
     let (w, h) = measure(c, max_w, cx);
     let w = match c.width {
-        Size::Fixed(v) => v,
+        Size::Fixed(v) => clamp_w(c, v),
         _ => w,
     };
     let h = match c.height {
@@ -182,32 +190,88 @@ fn measure_child<M>(c: &Element<M>, max_w: f32, cx: &mut LayoutCx) -> (f32, f32)
     (w, h)
 }
 
-/// The widths a row's children get in `avail`: fixed widths, then natural
-/// widths, then fill children sharing what is left by weight; children that
-/// do not fit shrink alike. Also returns the total fill weight.
-fn row_widths<M>(el: &Element<M>, avail: f32, cx: &mut LayoutCx) -> (Vec<f32>, f32) {
-    let mut mains = Vec::with_capacity(el.children.len());
-    let mut weight = 0.0;
-    for c in &el.children {
-        let fill = matches!(c.width, Size::Fill(_)) && !el.scroll;
-        mains.push(match c.width {
-            Size::Fixed(v) => v,
-            _ if fill => 0.0,
-            _ => measure(c, avail, cx).0,
-        });
-        if let (Size::Fill(f), true) = (c.width, fill) {
-            weight += f;
-        }
-    }
-    let gaps = el.gap * el.children.len().saturating_sub(1) as f32;
-    let free = (avail - mains.iter().sum::<f32>() - gaps).max(0.0);
-    if weight > 0.0 {
-        for (c, m) in el.children.iter().zip(mains.iter_mut()) {
-            if let Size::Fill(f) = c.width {
-                *m = clamp_w(c, free * f / weight);
+/// Shares `free` space across `Fill(weight)` children, freezing children that
+/// hit their maximum and redistributing the surplus to uncapped siblings.
+/// Returns the remaining uncapped weight (0.0 when every Fill child is capped,
+/// which leaves space for `Justify`).
+fn distribute_fill<M>(
+    children: &[Element<M>],
+    mains: &mut [f32],
+    free: f32,
+    size_of: impl Fn(&Element<M>) -> Size,
+    max_of: impl Fn(&Element<M>) -> Option<f32>,
+) -> f32 {
+    let mut active = vec![false; children.len()];
+    let mut weight = 0.0f32;
+    for (i, c) in children.iter().enumerate() {
+        if let Size::Fill(f) = size_of(c) {
+            if f > 0.0 {
+                active[i] = true;
+                weight += f;
             }
         }
     }
+    let mut remaining = free.max(0.0);
+    while weight > 0.0 {
+        let pass_remaining = remaining;
+        let pass_weight = weight;
+        let mut clamped_any = false;
+        for (i, c) in children.iter().enumerate() {
+            if !active[i] {
+                continue;
+            }
+            let Size::Fill(f) = size_of(c) else { continue };
+            let share = pass_remaining * f / pass_weight;
+            if let Some(limit) = max_of(c) {
+                let limit = limit.max(0.0);
+                if share >= limit {
+                    mains[i] = limit;
+                    remaining = (remaining - limit).max(0.0);
+                    active[i] = false;
+                    clamped_any = true;
+                }
+            }
+        }
+        if clamped_any {
+            weight = children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| match size_of(c) {
+                    Size::Fill(f) if active[i] => Some(f),
+                    _ => None,
+                })
+                .sum();
+        } else {
+            for (i, c) in children.iter().enumerate() {
+                if !active[i] {
+                    continue;
+                }
+                let Size::Fill(f) = size_of(c) else { continue };
+                mains[i] = remaining * f / weight;
+            }
+            break;
+        }
+    }
+    weight
+}
+
+/// The widths a row's children get in `avail`: fixed widths, then natural
+/// widths, then fill children sharing what is left by weight; children that
+/// do not fit shrink alike. Also returns the remaining uncapped fill weight.
+fn row_widths<M>(el: &Element<M>, avail: f32, cx: &mut LayoutCx) -> (Vec<f32>, f32) {
+    let mut mains = Vec::with_capacity(el.children.len());
+    for c in &el.children {
+        let fill = matches!(c.width, Size::Fill(_)) && !el.scroll;
+        mains.push(match c.width {
+            Size::Fixed(v) => clamp_w(c, v),
+            _ if fill => 0.0,
+            _ => measure(c, avail, cx).0,
+        });
+    }
+    let gaps = el.gap * el.children.len().saturating_sub(1) as f32;
+    let free = (avail - mains.iter().sum::<f32>() - gaps).max(0.0);
+    let weight =
+        if el.scroll { 0.0 } else { distribute_fill(&el.children, &mut mains, free, |c| c.width, |c| c.max_width) };
     let over = mains.iter().sum::<f32>() + gaps - avail;
     if !el.scroll && over > 0.0 {
         let flexible = |c: &Element<M>| !matches!(c.width, Size::Fixed(_));
@@ -231,8 +295,16 @@ fn cell_width(inner_w: f32, columns: usize, gap: f32) -> f32 {
 /// The width a grid child gets in a cell: its fixed or maximum width, at most the cell's.
 fn grid_child_width<M>(c: &Element<M>, cell: f32) -> f32 {
     match c.width {
-        Size::Fixed(v) => v.min(cell),
+        Size::Fixed(v) => clamp_w(c, v).min(cell),
         _ => clamp_w(c, cell),
+    }
+}
+
+/// The height a grid child gets in a row: its fixed or maximum height, at most the row's.
+fn grid_child_height<M>(c: &Element<M>, row_h: f32) -> f32 {
+    match c.height {
+        Size::Fixed(v) => clamp_h(c, v).min(row_h),
+        _ => clamp_h(c, row_h),
     }
 }
 
@@ -291,10 +363,9 @@ fn arrange<'a, M>(
             } else {
                 let mut mains = Vec::with_capacity(n);
                 let mut crosses = Vec::with_capacity(n);
-                let mut weight = 0.0;
                 for c in &el.children {
                     let w = match c.width {
-                        Size::Fixed(v) => v,
+                        Size::Fixed(v) => clamp_w(c, v),
                         Size::Fill(_) => clamp_w(c, cross_avail),
                         Size::Fit => measure(c, cross_avail, cx).0.min(cross_avail),
                     };
@@ -304,25 +375,15 @@ fn arrange<'a, M>(
                         _ if fill => 0.0,
                         _ => measure(c, w, cx).1,
                     });
-                    if let (Size::Fill(f), true) = (c.height, fill) {
-                        weight += f;
-                    }
                     crosses.push(Size::Fixed(w));
                 }
                 let free = (main_avail - mains.iter().sum::<f32>() - gaps).max(0.0);
-                if weight > 0.0 {
-                    for (c, m) in el.children.iter().zip(mains.iter_mut()) {
-                        if let Size::Fill(f) = c.height {
-                            *m = clamp_h(c, free * f / weight);
-                        }
-                    }
-                }
-                // Fill children held to their maximum leave space for justify.
-                let held =
-                    el.children.iter().zip(&mains).all(|(c, m)| {
-                        !matches!(c.height, Size::Fill(_)) || c.max_height.is_some_and(|h| *m >= h - 1e-3)
-                    });
-                (mains, crosses, if held { 0.0 } else { weight })
+                let weight = if el.scroll {
+                    0.0
+                } else {
+                    distribute_fill(&el.children, &mut mains, free, |c| c.height, |c| c.max_height)
+                };
+                (mains, crosses, weight)
             };
             let used: f32 = mains.iter().sum::<f32>() + gaps;
             let free = (main_avail - used).max(0.0);
@@ -385,7 +446,7 @@ fn arrange<'a, M>(
                         Align::End => cell - w,
                     };
                     let x = inner.x + k as f32 * (cell + el.gap) + slack;
-                    place(i, c, Rect::new(x, inner.y + y - offset, w, clamp_h(c, h)), cx, out);
+                    place(i, c, Rect::new(x, inner.y + y - offset, w, grid_child_height(c, h)), cx, out);
                 }
                 y += h + el.gap;
                 rows += 1;
@@ -398,7 +459,7 @@ fn arrange<'a, M>(
         Container::Stack => {
             for (i, c) in el.children.iter().enumerate() {
                 let w = match c.width {
-                    Size::Fixed(v) => v,
+                    Size::Fixed(v) => clamp_w(c, v),
                     Size::Fill(_) => clamp_w(c, inner.w),
                     Size::Fit => measure(c, inner.w, cx).0.min(inner.w),
                 };
@@ -784,5 +845,68 @@ pub(crate) mod tests {
         }
         let el: Element<()> = column([column([capped()])]);
         assert_eq!(rect_of(&lay(&el, 400.0, 600.0), 1).h, 40.0, "measured at its limit too");
+    }
+
+    #[test]
+    fn fixed_widths_keep_their_limit_everywhere() {
+        let capped = || spacer().width(Size::Fixed(200.0)).max_width(40.0).height(Size::Fixed(10.0));
+        for el in [column([capped()]), row([capped()]), stack([capped()]), grid(2, vec![capped(), spacer()])] {
+            let el: Element<()> = el.fill();
+            let l = lay(&el, 400.0, 600.0);
+            assert_eq!(rect_of(&l, 1).w, 40.0);
+        }
+    }
+
+    #[test]
+    fn grid_keeps_fixed_child_heights_inside_tall_rows() {
+        let el: Element<()> =
+            grid(2, vec![spacer().height(Size::Fixed(40.0)), spacer().height(Size::Fixed(200.0))]).fill();
+        let l = lay(&el, 400.0, 600.0);
+        assert_eq!(rect_of(&l, 1).h, 40.0);
+        assert_eq!(rect_of(&l, 2).h, 200.0);
+    }
+
+    #[test]
+    fn row_centers_when_fill_children_hit_max_width_and_redistributes_surplus() {
+        let centered: Element<()> = row([spacer().fill_width().max_width(400.0)]).justify(Justify::Center).fill_width();
+        let l = lay(&centered, 800.0, 100.0);
+        assert_eq!(rect_of(&l, 1).x, 200.0);
+        assert_eq!(rect_of(&l, 1).w, 400.0);
+
+        let shared: Element<()> = column([spacer().fill_height().max_height(400.0), spacer().fill_height()]).fill();
+        let l = lay(&shared, 400.0, 960.0);
+        assert_eq!(rect_of(&l, 1).h, 400.0);
+        assert_eq!(rect_of(&l, 2).h, 560.0);
+    }
+
+    #[test]
+    fn unwrapped_multiline_text_measures_all_lines_and_toast_clamps_to_max_w() {
+        let theme = Theme::default();
+        let lh = theme.typography.body.size * theme.typography.body.line;
+        let el: Element<()> = column([text("first\nsecond\nthird")]).fill();
+        let l = lay(&el, 400.0, 400.0);
+        assert!((rect_of(&l, 1).h - 3.0 * lh).abs() < 1e-3);
+
+        let long_toast: Element<()> = Element::new(Widget::Toast("a".repeat(200)));
+        let l = lay(&long_toast, 300.0, 100.0);
+        assert_eq!(rect_of(&l, 0).w, 300.0);
+    }
+
+    #[test]
+    fn padded_card_wrapped_text_does_not_phantom_rewrap_on_f32_roundtrip() {
+        struct NonExact;
+        impl Measure for NonExact {
+            fn text_width(&mut self, text: &str, _: f32, _: Weight) -> f32 {
+                // Choose a per-char width whose sum + 48.0 - 48.0 rounds down in f32.
+                text.chars().count() as f32 * 20.824_001
+            }
+        }
+        let el: Element<()> = column([card(text("aaaaaaaaaa").wrap())]).fill();
+        let theme = Theme::default();
+        let no_scroll = |_| 0.0;
+        let mut cx = LayoutCx { theme: &theme, measure: &mut NonExact, offset: &no_scroll };
+        let l = layout(&el, Rect::new(0.0, 0.0, 400.0, 400.0), &mut cx);
+        let lh = theme.typography.body.size * theme.typography.body.line;
+        assert!((rect_of(&l, 2).h - lh).abs() < 1e-3, "must stay 1 line: {:?}", rect_of(&l, 2));
     }
 }

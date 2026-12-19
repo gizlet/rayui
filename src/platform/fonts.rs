@@ -1267,6 +1267,9 @@ impl ShelfAtlas {
         let mut line_w = 0.0f32;
         let mut max_w = 0.0f32;
         for c in text.chars() {
+            if c == '\r' {
+                continue;
+            }
             if c == '\n' {
                 if line_w > max_w {
                     max_w = line_w;
@@ -1274,7 +1277,7 @@ impl ShelfAtlas {
                 line_w = 0.0;
                 continue;
             }
-            let idx = self.lookup_index(c as i32);
+            let idx = self.lookup_index(if c == '\t' { ' ' as i32 } else { c as i32 });
             let g = &self.glyphs[idx];
             if g.advanceX > 0 {
                 line_w += g.advanceX as f32;
@@ -1317,6 +1320,9 @@ impl ShelfAtlas {
         }
 
         for c in text.chars() {
+            if c == '\r' {
+                continue;
+            }
             if c == '\n' {
                 if measure_line > measure_max {
                     measure_max = measure_line;
@@ -1326,7 +1332,7 @@ impl ShelfAtlas {
                 offset_y += line_step;
                 continue;
             }
-            let cp = c as i32;
+            let cp = if c == '\t' { ' ' as i32 } else { c as i32 };
             let idx = self.lookup_index(cp);
             let g = &self.glyphs[idx];
             let rec = self.recs[idx];
@@ -1358,8 +1364,9 @@ impl ShelfAtlas {
                 offset_x += adv * scale_factor;
                 measure_line += adv;
             } else {
-                offset_x += rec.width * scale_factor;
-                measure_line += rec.width + g.offsetX as f32;
+                let adv = rec.width + g.offsetX as f32;
+                offset_x += adv * scale_factor;
+                measure_line += adv;
             }
         }
 
