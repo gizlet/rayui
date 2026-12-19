@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.9.1" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.9.2" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
