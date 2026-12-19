@@ -284,7 +284,10 @@ fn slider_value(w: &Widget) -> Option<f32> {
 /// The slider's track, left and right, in a widget at `r`.
 fn slider_track(w: &Widget, r: Rect, theme: &Theme) -> Option<(f32, f32)> {
     match w {
-        Widget::Slider { .. } => Some((r.x + 14.0, r.right() - 14.0)),
+        Widget::Slider { .. } => {
+            let inset = crate::widgets::SLIDER_TRACK_INSET;
+            Some((r.x + inset, r.right() - inset))
+        }
         Widget::ListRow { trailing: Trailing::Slider(..), .. } => {
             let right = r.right() - theme.density.padding;
             let bw = (r.w * 0.42).min(340.0);
@@ -1934,8 +1937,10 @@ mod tests {
 
     #[test]
     fn left_and_right_adjust_a_focused_slider_and_a_drag_sets_it() {
+        let inset = crate::widgets::SLIDER_TRACK_INSET;
         let el: Element<Msg> =
-            column([slider(0.5).on_change(Msg::Value, 0.1).width(crate::element::Size::Fixed(228.0))]).fill();
+            column([slider(0.5).on_change(Msg::Value, 0.1).width(crate::element::Size::Fixed(200.0 + 2.0 * inset))])
+                .fill();
         let l = lay(&el, 400.0, 300.0);
         let mut rt = Runtime::new();
         let theme = Theme::default();
@@ -1944,9 +1949,33 @@ mod tests {
         assert!(matches!(msgs[0], Msg::Value(v) if (v - 0.6).abs() < 1e-6));
         let r = l.nodes[1].rect;
         let press =
-            Input { pointer: vec![Pointer::Down { id: 0, x: r.x + 14.0 + 50.0, y: r.cy() }], ..Input::default() };
+            Input { pointer: vec![Pointer::Down { id: 0, x: r.x + inset + 50.0, y: r.cy() }], ..Input::default() };
         let msgs = rt.process(&l, &press, &theme, 0.0);
         assert!(matches!(msgs[..], [Msg::Value(v)] if (v - 0.25).abs() < 1e-3), "{msgs:?}");
+    }
+
+    #[test]
+    fn standalone_slider_pointer_maps_visible_track_endpoints_and_thumb() {
+        let inset = crate::widgets::SLIDER_TRACK_INSET;
+        let el: Element<Msg> =
+            column([slider(0.5).on_change(Msg::Value, 0.1).width(crate::element::Size::Fixed(228.0))]).fill();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        let r = l.nodes[1].rect;
+        let x0 = r.x + inset;
+        let x1 = r.right() - inset;
+
+        // Pressing the drawn thumb at 0.5 emits no spurious jump.
+        let at_thumb =
+            Input { pointer: vec![Pointer::Down { id: 0, x: (x0 + x1) * 0.5, y: r.cy() }], ..Input::default() };
+        assert!(rt.process(&l, &at_thumb, &theme, 0.0).is_empty());
+
+        // Pressing the visible minimum and maximum maps cleanly to 0.0 and 1.0.
+        let at_min = Input { pointer: vec![Pointer::Move { id: 0, x: x0, y: r.cy() }], ..Input::default() };
+        assert!(matches!(rt.process(&l, &at_min, &theme, 0.0)[..], [Msg::Value(v)] if v.abs() < 1e-6));
+        let at_max = Input { pointer: vec![Pointer::Move { id: 0, x: x1, y: r.cy() }], ..Input::default() };
+        assert!(matches!(rt.process(&l, &at_max, &theme, 0.0)[..], [Msg::Value(v)] if (v - 1.0).abs() < 1e-6));
     }
 
     #[test]

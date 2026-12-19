@@ -12,6 +12,10 @@ use crate::shell::Hint;
 use crate::theme::{alpha, mix, rgb, States, Type};
 use raylib_sys::Color;
 
+/// Horizontal inset of a standalone [`Widget::Slider`] track from its rect
+/// edges, matching the 22 lu focused/pressed thumb halo radius.
+pub(crate) const SLIDER_TRACK_INSET: f32 = 22.0;
+
 /// What a widget needs besides its rectangle.
 pub(crate) struct DrawCx<'a> {
     pub states: States,
@@ -118,7 +122,9 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
             }
             switch(p, x, r.cy(), cx.anim, s);
         }
-        Widget::Slider { value } => slider(p, r.x + 22.0, r.cy(), (r.w - 44.0).max(0.0), *value, s),
+        Widget::Slider { value } => {
+            slider(p, r.x + SLIDER_TRACK_INSET, r.cy(), (r.w - 2.0 * SLIDER_TRACK_INSET).max(0.0), *value, s)
+        }
         Widget::Progress { value, role } => {
             let h = r.h.min(14.0);
             p.rect(r.x, r.cy() - h / 2.0, r.w, h, h / 2.0, alpha(c.outline, 0.9));
