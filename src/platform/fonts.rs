@@ -54,7 +54,7 @@ const BODY_SEED_MAX_BUCKET: u32 = 28;
 const CACHE_MAGIC: &[u8; 4] = b"GZF1";
 /// Maximum total bytes kept inside the font atlas disk cache directory.
 #[cfg(not(target_os = "emscripten"))]
-const CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Snaps a physical pixel size upward to one of [`FONT_BUCKETS`] (capped at 52).
 pub fn bucket_px(px: u32) -> u32 {
@@ -646,6 +646,115 @@ impl PreparedAtlas {
 
     pub fn px(&self) -> u32 {
         self.px
+    }
+
+    /// Appends extra rasterized glyphs directly into this CPU-prepared atlas
+    /// without mutating the deterministic seed cache file on disk. Doubles the
+    /// atlas on CPU if needed (up to `max_dim`), preserving packed seed glyphs
+    /// without re-rasterizing them.
+    #[cfg(not(target_os = "emscripten"))]
+    fn append_extra(&mut self, mut new_glyphs: Vec<GlyphInfo>, attempted: &[i32]) {
+        let found: HashSet<i32> = new_glyphs.iter().map(|g| g.value).collect();
+        for &cp in attempted {
+            if !found.contains(&cp) {
+                self.unsupported.insert(cp);
+            }
+        }
+        if new_glyphs.is_empty() {
+            return;
+        }
+        let mut overflow_at = None;
+        let dim = self.packer.width as usize;
+        for (idx, g) in new_glyphs.iter_mut().enumerate() {
+            let gw = g.image.width.max(0) as u32;
+            let gh = g.image.height.max(0) as u32;
+            let Some((x, y)) = self.packer.alloc(gw, gh) else {
+                overflow_at = Some(idx);
+                break;
+            };
+            if gw > 0 && gh > 0 {
+                blit_glyph_r8(&g.image, &mut self.pixels_r8, dim, x, y);
+            }
+            free_glyph_image(g);
+            self.glyphs.push(*g);
+            self.recs.push(Rectangle { x: x as f32, y: y as f32, width: gw as f32, height: gh as f32 });
+        }
+        if let Some(start) = overflow_at {
+            if self.packer.width < self.max_dim {
+                let mut next_dim = (self.packer.width * 2).min(self.max_dim);
+                let old_w = self.packer.width as usize;
+                let (new_packer, new_pixels, new_glyphs_out, new_recs_out) = loop {
+                    let mut p = ShelfPacker::new(next_dim, next_dim, PADDING as u32);
+                    let mut dst = vec![0u8; (next_dim as usize) * (next_dim as usize)];
+                    let mut out_g = Vec::with_capacity(self.glyphs.len() + new_glyphs.len() - start);
+                    let mut out_r = Vec::with_capacity(out_g.capacity());
+                    let mut fits = true;
+                    for (g, r) in self.glyphs.iter().zip(&self.recs) {
+                        let gw = r.width.round().max(0.0) as u32;
+                        let gh = r.height.round().max(0.0) as u32;
+                        if let Some((dx, dy)) = p.alloc(gw, gh) {
+                            blit_r8_rect(
+                                &self.pixels_r8,
+                                old_w,
+                                r.x.round().max(0.0) as usize,
+                                r.y.round().max(0.0) as usize,
+                                gw as usize,
+                                gh as usize,
+                                &mut dst,
+                                next_dim as usize,
+                                dx as usize,
+                                dy as usize,
+                            );
+                            out_g.push(*g);
+                            out_r.push(Rectangle { x: dx as f32, y: dy as f32, width: gw as f32, height: gh as f32 });
+                        } else if next_dim < self.max_dim {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if fits {
+                        for g in &new_glyphs[start..] {
+                            let gw = g.image.width.max(0) as u32;
+                            let gh = g.image.height.max(0) as u32;
+                            if let Some((dx, dy)) = p.alloc(gw, gh) {
+                                if gw > 0 && gh > 0 {
+                                    blit_glyph_r8(&g.image, &mut dst, next_dim as usize, dx, dy);
+                                }
+                                let mut clean = *g;
+                                clean.image = ffi::Image {
+                                    data: std::ptr::null_mut(),
+                                    width: 0,
+                                    height: 0,
+                                    mipmaps: 0,
+                                    format: 0,
+                                };
+                                out_g.push(clean);
+                                out_r.push(Rectangle {
+                                    x: dx as f32,
+                                    y: dy as f32,
+                                    width: gw as f32,
+                                    height: gh as f32,
+                                });
+                            } else if next_dim < self.max_dim {
+                                fits = false;
+                                break;
+                            }
+                        }
+                    }
+                    if fits {
+                        break (p, dst, out_g, out_r);
+                    }
+                    next_dim = (next_dim * 2).min(self.max_dim);
+                };
+                self.packer = new_packer;
+                self.pixels_r8 = new_pixels;
+                self.glyphs = new_glyphs_out;
+                self.recs = new_recs_out;
+            }
+            for g in &mut new_glyphs[start..] {
+                free_glyph_image(g);
+            }
+        }
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -1581,7 +1690,9 @@ impl Fonts {
 
     /// Loads a CPU-prepared bucket from `cache_dir` when its fingerprint + seed
     /// hash match, otherwise rasterizes on CPU and atomically writes the `.r8`
-    /// cache file. Safe to run before `InitWindow()` (zero GL calls).
+    /// cache file. Any dynamic `extra` characters are packed on top in memory
+    /// so the on-disk `.r8` key stays deterministic and never thrashes across
+    /// different screen visit orders. Safe to run before `InitWindow()` (zero GL calls).
     #[cfg(not(target_os = "emscripten"))]
     pub fn load_or_prepare_bucket_cpu(
         &self,
@@ -1592,8 +1703,33 @@ impl Fonts {
     ) -> PreparedAtlas {
         let key = self.bucket_key(weight, px);
         let extra_cps: Vec<i32> = extra.iter().filter(|c| !c.is_control()).map(|&c| c as i32).collect();
-        let cps = self.initial_codepoints_for(key.1, &extra_cps);
-        self.load_or_prepare_cps(cache_dir, key, &cps)
+        self.load_or_prepare_with_extra(cache_dir, key, &extra_cps)
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn load_or_prepare_with_extra(&self, cache_dir: &Path, key: (Weight, u32), extra: &[i32]) -> PreparedAtlas {
+        let seed_cps = self.initial_codepoints_for(key.1, &[]);
+        let mut prepared = self.load_or_prepare_cps(cache_dir, key, &seed_cps);
+        if !extra.is_empty() {
+            let mut seen: HashSet<i32> = HashSet::with_capacity(prepared.glyphs.len() + prepared.unsupported.len());
+            for g in &prepared.glyphs {
+                seen.insert(g.value);
+            }
+            for &cp in &prepared.unsupported {
+                seen.insert(cp);
+            }
+            let mut missing = Vec::new();
+            for &cp in extra {
+                if seen.insert(cp) {
+                    missing.push(cp);
+                }
+            }
+            if !missing.is_empty() {
+                let new_glyphs = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &missing);
+                prepared.append_extra(new_glyphs, &missing);
+            }
+        }
+        prepared
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -1643,17 +1779,18 @@ impl Fonts {
     }
 
     fn build_bucket(&mut self, key: (Weight, u32), extra: &[i32]) {
-        let cps = self.initial_codepoints_for(key.1, extra);
         #[cfg(not(target_os = "emscripten"))]
         let atlas = if let Some(dir) = self.cache_dir.as_deref() {
-            let prepared = self.load_or_prepare_cps(dir, key, &cps);
+            let prepared = self.load_or_prepare_with_extra(dir, key, extra);
             ShelfAtlas::from_prepared(prepared)
         } else {
+            let cps = self.initial_codepoints_for(key.1, extra);
             let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
             ShelfAtlas::build(key.0, key.1, initial, &cps, self.start_dim_for(key.1), self.max_atlas_size)
         };
         #[cfg(target_os = "emscripten")]
         let atlas = {
+            let cps = self.initial_codepoints_for(key.1, extra);
             let initial = rasterize_glyphs(self.system.as_ref(), key.0, key.1, &cps);
             ShelfAtlas::build(key.0, key.1, initial, &cps, self.start_dim_for(key.1), self.max_atlas_size)
         };
@@ -1938,6 +2075,65 @@ mod tests {
         assert_eq!(p1.packer, p2.packer);
         assert_eq!(p1.glyphs.len(), p2.glyphs.len());
         assert_eq!(p1.pixels_r8, p2.pixels_r8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "emscripten"), not(feature = "gizlet-os")))]
+    fn disk_cache_shares_seed_file_across_different_extra_sets() {
+        let dir = std::env::temp_dir().join(format!("rayui-font-cache-extra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fonts = Fonts::new(["系统设置"]);
+        let p1 = fonts.load_or_prepare_bucket_cpu(&dir, Weight::Bold, 38, &['自', '助']);
+        let p2 = fonts.load_or_prepare_bucket_cpu(&dir, Weight::Bold, 38, &['大', '胃', '王']);
+        let r8_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("r8"))
+            .count();
+        assert_eq!(r8_count, 1, "dynamic extra glyphs must not create duplicate .r8 cache files");
+        assert!(p1.glyphs.iter().any(|g| g.value == '自' as i32));
+        assert!(p1.glyphs.iter().any(|g| g.value == '助' as i32));
+        assert!(!p1.glyphs.iter().any(|g| g.value == '王' as i32));
+        assert!(p2.glyphs.iter().any(|g| g.value == '大' as i32));
+        assert!(p2.glyphs.iter().any(|g| g.value == '胃' as i32));
+        assert!(p2.glyphs.iter().any(|g| g.value == '王' as i32));
+        assert!(!p2.glyphs.iter().any(|g| g.value == '自' as i32));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "emscripten"), not(feature = "gizlet-os")))]
+    fn cached_build_bucket_reuses_seed_and_grows_on_extra_overflow() {
+        let dir = std::env::temp_dir().join(format!("rayui-font-cache-grow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut f1 = Fonts::new(["种子"]);
+        f1.initial_atlas_size = 128;
+        f1.set_cache_dir(&dir);
+        f1.ensure_for(Weight::Bold, 38, "商店");
+        assert!(f1.rebuild_if_needed());
+        assert!(f1.faces[&(Weight::Bold, 38)].seen.contains(&('商' as i32)));
+        assert!(f1.measure_text(Weight::Bold, 38, "商店", 38.0) > 0.0);
+
+        let mut f2 = Fonts::new(["种子"]);
+        f2.initial_atlas_size = 128;
+        f2.set_cache_dir(&dir);
+        let overflow: String = (0x4E00u32..0x4EC0u32).filter_map(char::from_u32).collect();
+        f2.ensure_for(Weight::Bold, 38, &overflow);
+        assert!(f2.rebuild_if_needed());
+
+        let r8_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("r8"))
+            .count();
+        assert_eq!(r8_count, 1, "different extra sets must still share one seed .r8 file");
+        let atlas = &f2.faces[&(Weight::Bold, 38)];
+        assert!(atlas.packer.width > 128, "expected CPU atlas growth on extra overflow");
+        for ch in overflow.chars() {
+            assert!(atlas.seen.contains(&(ch as i32)));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

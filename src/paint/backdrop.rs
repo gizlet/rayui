@@ -181,6 +181,8 @@ pub(crate) struct Backdrop {
     scratch: Target,
     /// The signature of what the page shows, to skip painting it again.
     sig: Option<u64>,
+    /// True once `end_backdrop` completed a valid paint at the current size.
+    ready: bool,
     /// While the page is being painted: what to put back after it, and the
     /// signature it is being painted for.
     painting: Option<(Saved, Option<u64>)>,
@@ -197,6 +199,7 @@ impl Backdrop {
             soft: clamped(sw, sh),
             scratch: clamped(sw, sh),
             sig: None,
+            ready: false,
             painting: None,
             shaders,
         }
@@ -255,6 +258,9 @@ fn pass(src: &Target, dst: &Target, program: &Program, value: [f32; 2]) {
     let d = dst.rt.texture;
     unsafe {
         ffi::BeginTextureMode(dst.rt);
+        // Clear before opaque full-screen overwrite so tile-based GPUs (e.g.
+        // Mali Panfrost) discard the prior frame instead of reloading from DDR.
+        ffi::ClearBackground(Color { r: 0, g: 0, b: 0, a: 255 });
         ffi::rlDisableColorBlend();
         ffi::BeginShaderMode(program.shader);
         program.set(0, &value);
@@ -291,7 +297,7 @@ impl Painter {
         let (w, h, k) = render_size();
         match &self.backdrop {
             Some(b) if b.size() == (w, h) => {
-                if sig.is_some() && b.sig == sig {
+                if sig.is_some() && b.ready && b.sig == sig {
                     return false;
                 }
             }
@@ -315,7 +321,34 @@ impl Painter {
         let logical = (self.w, self.h);
         if let Some(b) = &mut self.backdrop {
             b.sig = sig;
+            b.ready = true;
             b.blur(logical);
+        }
+    }
+
+    /// Whether a completed backdrop image matching the current render size is
+    /// ready for [`Painter::backdrop`] and [`Painter::frosted`].
+    ///
+    /// Useful when [`Painter::begin_backdrop`] returns `false`: `has_backdrop()`
+    /// is `true` on a `sig` cache hit, and `false` when no backdrop was painted
+    /// (e.g. headless mode or after [`Painter::clear_backdrop`]).
+    pub fn has_backdrop(&self) -> bool {
+        if !unsafe { ffi::IsWindowReady() } {
+            return false;
+        }
+        let (w, h, _) = render_size();
+        self.backdrop.as_ref().is_some_and(|b| b.ready && b.painting.is_none() && b.size() == (w, h))
+    }
+
+    /// Invalidates any cached backdrop without releasing its GPU targets, so
+    /// [`Painter::has_backdrop`] becomes `false` and [`Painter::frosted`] will
+    /// not sample a stale page until the next [`Painter::begin_backdrop`].
+    pub fn clear_backdrop(&mut self) {
+        if let Some(b) = &mut self.backdrop {
+            if b.painting.is_none() {
+                b.sig = None;
+                b.ready = false;
+            }
         }
     }
 
@@ -338,7 +371,7 @@ impl Painter {
     /// the page. The opacity and the origin do not apply.
     pub fn backdrop(&self, blur: f32, veil: Color) {
         // Not while the page is being painted: it would be drawn into itself.
-        let Some(b) = self.backdrop.as_ref().filter(|b| b.painting.is_none()) else { return };
+        let Some(b) = self.backdrop.as_ref().filter(|b| b.ready && b.painting.is_none()) else { return };
         let blur = blur.clamp(0.0, 1.0);
         let unit = |v: u8| v as f32 / 255.0;
         let strength = unit(veil.a);
@@ -376,7 +409,11 @@ impl Painter {
         if w <= 0.0 || h <= 0.0 || a <= 0.0 {
             return;
         }
-        let glass = self.backdrop.as_ref().and_then(|b| Some((b.soft.rt.texture, &b.shaders.as_ref()?.frost)));
+        let glass = self
+            .backdrop
+            .as_ref()
+            .filter(|b| b.ready && b.painting.is_none())
+            .and_then(|b| Some((b.soft.rt.texture, &b.shaders.as_ref()?.frost)));
         let Some((soft, frost)) = glass else {
             self.rect(x, y, w, h, radius, Color { a: 255, ..tint });
             return;
@@ -453,5 +490,16 @@ mod tests {
         assert_eq!(shrunk(1024, 768), (256, 192));
         assert_eq!(shrunk(642, 481), (161, 121));
         assert_eq!(shrunk(1, 1), (1, 1));
+    }
+
+    #[test]
+    fn headless_painter_reports_no_backdrop() {
+        let mut p =
+            Painter::new(crate::platform::fonts::Fonts::new(std::iter::empty()), crate::theme::Theme::default());
+        assert!(!p.has_backdrop());
+        assert!(!p.begin_backdrop(Some(42)));
+        assert!(!p.has_backdrop());
+        p.clear_backdrop();
+        assert!(!p.has_backdrop());
     }
 }
