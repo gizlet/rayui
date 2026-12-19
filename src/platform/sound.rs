@@ -107,7 +107,10 @@ const IDLE_SECONDS: f64 = 0.6;
 #[cfg(not(target_os = "emscripten"))]
 const MUSIC_POLL_MS: u64 = 20;
 /// Seconds before opening a device that failed to open is tried again.
-const RETRY_SECONDS: f64 = 30.0;
+#[cfg(not(test))]
+const RETRY_SECONDS: f64 = 5.0;
+#[cfg(test)]
+const RETRY_SECONDS: f64 = 0.03;
 
 fn clamp_gain(gain: f32) -> f32 {
     if gain.is_finite() {
@@ -223,7 +226,14 @@ fn prepare_track(track: MusicTrack) -> Option<PreparedTrack> {
 #[cfg(not(target_os = "emscripten"))]
 fn read_track_file(path: &std::path::Path) -> Option<MusicBytes> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BGM_FILE_BYTES as u64 {
         return None;
@@ -715,6 +725,13 @@ fn audio_thread<B: AudioBackend>(
         Open::Ready
     };
 
+    struct PendingMusic {
+        tracks: Vec<PreparedTrack>,
+        fallback: Option<PreparedTrack>,
+        gain: f32,
+    }
+    let mut pending_music: Option<PendingMusic> = None;
+
     loop {
         if abort_init.load(Ordering::Acquire) {
             break;
@@ -727,6 +744,30 @@ fn audio_thread<B: AudioBackend>(
                     backend.update_music(active_handle);
                     advance_if_finished(&mut backend, &mut music, &mut quiet_at);
                     last_music_update = Instant::now();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else if pending_music.is_some() {
+            let wait = retry_at.map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()));
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => {
+                    match ensure_open(&mut backend, &mut sounds, &mut music, &mut owned_device, &mut retry_at, &cached)
+                    {
+                        Open::Ready => {
+                            if let Some(pm) = pending_music.take() {
+                                if let Some(queue) = start_music_queue(&mut backend, pm.tracks, pm.fallback, pm.gain) {
+                                    music = Some(queue);
+                                    last_music_update = Instant::now();
+                                } else {
+                                    quiet_at = quiet_at.max(Instant::now());
+                                }
+                            }
+                        }
+                        Open::Unavailable => {}
+                        Open::Abort => break,
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -749,6 +790,7 @@ fn audio_thread<B: AudioBackend>(
         match cmd {
             AudioCmd::Shutdown => break,
             AudioCmd::Release(ack_tx) => {
+                pending_music = None;
                 close(&mut backend, &mut sounds, &mut music, &mut owned_device);
                 retry_at = None;
                 let _ = ack_tx.send(());
@@ -775,6 +817,14 @@ fn audio_thread<B: AudioBackend>(
                 let i = sfx as usize;
                 backend.play_sound(sounds[i], gain, pan);
                 quiet_at = quiet_at.max(Instant::now() + lengths[i]);
+                if music.is_none() {
+                    if let Some(pm) = pending_music.take() {
+                        if let Some(queue) = start_music_queue(&mut backend, pm.tracks, pm.fallback, pm.gain) {
+                            music = Some(queue);
+                            last_music_update = Instant::now();
+                        }
+                    }
+                }
             }
             AudioCmd::PlayMusic { tracks, fallback, gain } => {
                 if abort_init.load(Ordering::Acquire) {
@@ -782,9 +832,13 @@ fn audio_thread<B: AudioBackend>(
                 }
                 match ensure_open(&mut backend, &mut sounds, &mut music, &mut owned_device, &mut retry_at, &cached) {
                     Open::Ready => {}
-                    Open::Unavailable => continue,
+                    Open::Unavailable => {
+                        pending_music = Some(PendingMusic { tracks, fallback, gain });
+                        continue;
+                    }
                     Open::Abort => break,
                 }
+                pending_music = None;
                 if let Some(old) = music.take() {
                     stop_queue(&mut backend, old);
                 }
@@ -799,9 +853,12 @@ fn audio_thread<B: AudioBackend>(
                 if let Some(ref mut queue) = music {
                     queue.gain = gain;
                     backend.set_music_volume(queue.active.handle, gain);
+                } else if let Some(ref mut pm) = pending_music {
+                    pm.gain = gain;
                 }
             }
             AudioCmd::StopMusic => {
+                pending_music = None;
                 if let Some(old) = music.take() {
                     stop_queue(&mut backend, old);
                     quiet_at = quiet_at.max(Instant::now());
@@ -1472,6 +1529,7 @@ mod tests {
             updates_for_current: usize,
             decode_sfx_calls: Vec<(String, usize)>,
             reject_sfx: bool,
+            fail_init: bool,
             next_id: usize,
             in_init: bool,
             init_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -1536,7 +1594,9 @@ mod tests {
                 let (lock, cvar) = &*self.shared;
                 let mut s = lock.lock().unwrap();
                 s.in_init = false;
-                s.device_ready = true;
+                if !s.fail_init {
+                    s.device_ready = true;
+                }
                 s.init_calls += 1;
                 cvar.notify_all();
             }
@@ -2047,6 +2107,62 @@ mod tests {
             });
 
             player.stop_music();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn unavailable_device_caches_music_playlist_and_starts_once_ready() {
+            let mock = MockAudio::default();
+            mock.shared.0.lock().unwrap().fail_init = true;
+            let mut player = mock_player(&mock);
+
+            // Device unavailable on startup: PlayMusic is cached, SetMusicVolume updates pending gain.
+            player.play_music_playlist(
+                [MusicTrack::memory(".mp3", vec![1u8; 12])],
+                Some(MusicTrack::memory(".mp3", vec![2u8; 24])),
+                0.2,
+                0.0,
+            );
+            mock.wait_until(|s| s.init_calls >= 1);
+            player.set_music_volume(0.55);
+
+            // Once device recovers, retry timer starts the cached playlist with the updated gain.
+            mock.shared.0.lock().unwrap().fail_init = false;
+            mock.wait_until(|s| s.music_loads.len() == 1);
+            mock.snapshot(|s| {
+                assert_eq!(s.music_loads[0], (".mp3".into(), 12, 0.55, true));
+            });
+
+            // StopMusic while unavailable cancels the cached playlist so recovery stays quiet.
+            player.stop_music();
+            mock.wait_until(|s| s.music_unloads.len() == 1);
+            player.set_paused(true);
+            mock.shared.0.lock().unwrap().fail_init = true;
+            player.set_paused(false);
+            player.play_music(".mp3", vec![3u8; 16], 0.3, 1.0);
+            mock.wait_until(|s| s.init_calls >= 3);
+            player.stop_music();
+            mock.shared.0.lock().unwrap().fail_init = false;
+            std::thread::sleep(Duration::from_millis(80));
+            mock.snapshot(|s| {
+                assert_eq!(s.music_loads.len(), 1);
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn read_track_file_rejects_symlinks_without_following() {
+            let dir = std::env::temp_dir().join(format!("rayui-symlink-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let target = dir.join("real.mp3");
+            let link = dir.join("link.mp3");
+            std::fs::write(&target, vec![0x11u8; 16]).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            assert!(read_track_file(&target).is_some());
+            assert!(read_track_file(&link).is_none());
+
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
