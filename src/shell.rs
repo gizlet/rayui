@@ -228,7 +228,12 @@ impl<M: Clone + 'static> From<Page<M>> for Element<M> {
         // them on the parts marked with `ShellPart` before each layout.
         let mut top = row::<M>([]).align(Align::Center).fill_width().gap(14.0).shell(ShellPart::TopBar);
         if p.brand {
-            top = top.child(crate::widgets::icon(Icon::Logo, 40.0).role(Role::Primary));
+            top = top.child(
+                crate::widgets::icon(Icon::Logo, 40.0)
+                    .width(Size::Fixed(40.0))
+                    .height(Size::Fixed(40.0))
+                    .role(Role::Primary),
+            );
         }
         top = top.child(text(p.title).style(Type::Headline)).child(spacer().fill_width());
         if p.status {
@@ -290,7 +295,7 @@ impl ShellPart {
             ShellPart::Body => el.padding = Insets { top: 4.0, right: d.margin, bottom: 10.0, left: d.margin },
             ShellPart::BottomBar => el.height = Size::Fixed(d.bottom_bar),
             ShellPart::ToastArea => {
-                el.padding = Insets { top: 0.0, right: 0.0, bottom: d.bottom_bar + 18.0, left: 0.0 }
+                el.padding = Insets { top: 0.0, right: d.margin, bottom: d.bottom_bar + 18.0, left: d.margin }
             }
             ShellPart::SheetArea => {
                 el.padding = Insets {
@@ -365,24 +370,24 @@ impl<M: Clone + 'static> From<Dialog<M>> for Element<M> {
     fn from(d: Dialog<M>) -> Element<M> {
         // The body scrolls when the sheet would be taller than the screen, so the
         // title and the buttons stay in view.
-        let mut body = column::<M>([]).gap(16.0).fill_width();
-        if !d.body.is_empty() {
-            body = body.child(text(d.body).wrap().role(Role::OnSurfaceVariant).fill_width());
+        let mut children: Vec<Element<M>> = vec![text(d.title).style(Type::Title).fill_width()];
+        if !d.body.is_empty() || d.content.is_some() {
+            let mut body = column::<M>([]).gap(16.0).fill_width();
+            if !d.body.is_empty() {
+                body = body.child(text(d.body).wrap().role(Role::OnSurfaceVariant).fill_width());
+            }
+            if let Some(c) = d.content {
+                body = body.child(c);
+            }
+            children.push(body.scroll().fill_height());
         }
-        if let Some(c) = d.content {
-            body = body.child(c);
+        if !d.actions.is_empty() {
+            let mut actions: Vec<Element<M>> = d.actions;
+            actions.reverse();
+            children.push(spacer().height(Size::Fixed(8.0)));
+            children.push(row(actions).gap(14.0).justify(Justify::End).fill_width());
         }
-        let mut actions: Vec<Element<M>> = d.actions;
-        actions.reverse();
-        let inner = column([
-            text(d.title).style(Type::Title).fill_width(),
-            body.scroll().fill_height(),
-            spacer().height(Size::Fixed(8.0)),
-            row(actions).gap(14.0).justify(Justify::End).fill_width(),
-        ])
-        .gap(16.0)
-        .fill_width()
-        .fill_height();
+        let inner = column(children).gap(16.0).fill_width().fill_height();
         let mut sheet = crate::widgets::card(inner).fill_width().max_width(680.0).elevation(3).pad(30.0);
         sheet.widget = Widget::Surface { color: None, role: Role::Surface, radius: 28.0, elevation: 3, border: false };
         let mut scrim = Element::new(Widget::Scrim).fill();
@@ -610,5 +615,33 @@ mod tests {
     fn languages() {
         assert_eq!(Strings::for_lang("zh-CN").back, "返回");
         assert_eq!(Strings::for_lang("en_US.UTF-8").back, "Back");
+    }
+
+    #[test]
+    fn dialog_omits_empty_body_and_actions_and_toast_area_keeps_margin() {
+        let bare: Element<()> = dialog("Only title", "").into();
+        // root -> [scrim, stack([sheet([inner])])]; inner should hold only title.
+        let inner = &bare.children[1].children[0].children[0];
+        assert_eq!(inner.children.len(), 1);
+
+        let with_action: Element<()> = dialog("Confirm", "").action("OK", ()).into();
+        let inner = &with_action.children[1].children[0].children[0];
+        // [title, spacer(8), row(actions)] — no empty body slot.
+        assert_eq!(inner.children.len(), 3);
+
+        let theme = crate::theme::Theme::default();
+        let mut area: Element<()> = stack([]).shell(ShellPart::ToastArea);
+        ShellPart::ToastArea.apply(&mut area, &theme);
+        assert_eq!(area.padding.left, theme.density.margin);
+        assert_eq!(area.padding.right, theme.density.margin);
+    }
+
+    #[test]
+    fn page_brand_logo_keeps_fixed_size() {
+        let el: Element<()> = page("A very long title").brand().into();
+        let top = &el.children[0].children[0];
+        let logo = &top.children[0];
+        assert_eq!(logo.width, Size::Fixed(40.0));
+        assert_eq!(logo.height, Size::Fixed(40.0));
     }
 }
