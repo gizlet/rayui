@@ -83,28 +83,34 @@ void main() {
 }
 ";
 
-/// Each shader, and the uniforms it is given, in order.
-const PROGRAMS: [(&str, &[&CStr]); 4] = [
-    (SHRINK_FS, &[c"texel"]),
-    (BLUR_FS, &[c"blurStep"]),
-    (SHOW_FS, &[c"texture1", c"amount", c"veil"]),
-    (FROST_FS, &[c"rect", c"shape", c"tint"]),
+/// Each shader, whether it needs `highp` fragment precision on GLES, and the
+/// uniforms it is given, in order. Only `FROST_FS` does pixel-coordinate SDF
+/// math that exceeds half-float range on 1024+ px screens; the shrink, blur,
+/// and composite passes work in normalized UV and color space where `mediump`
+/// runs at full FP16 throughput on Mali / PowerVR mobile GPUs.
+const PROGRAMS: [(&str, bool, &[&CStr]); 4] = [
+    (SHRINK_FS, false, &[c"texel"]),
+    (BLUR_FS, false, &[c"blurStep"]),
+    (SHOW_FS, false, &[c"texture1", c"amount", c"veil"]),
+    (FROST_FS, true, &[c"rect", c"shape", c"tint"]),
 ];
 
 /// `body` after the lines that make it a fragment shader for raylib's GL
 /// `version`; None for a GL without shaders.
-fn source(version: i32, body: &str) -> Option<String> {
+fn source(version: i32, body: &str, high_precision: bool) -> Option<String> {
     use ffi::rlGlVersion as V;
     // Places in pixels need more than half floats on a 1024-pixel screen.
     const HIGH: &str =
         "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n";
+    const MEDIUM: &str = "precision mediump float;\n";
     const NEW: &str = "in vec2 fragTexCoord;\nin vec4 fragColor;\nout vec4 finalColor;\n#define TEX texture\n#define OUT finalColor\n";
     const OLD: &str =
         "varying vec2 fragTexCoord;\nvarying vec4 fragColor;\n#define TEX texture2D\n#define OUT gl_FragColor\n";
+    let prec = if high_precision { HIGH } else { MEDIUM };
     let head = match version {
         v if v == V::RL_OPENGL_33 as i32 || v == V::RL_OPENGL_43 as i32 => format!("#version 330\n{NEW}"),
-        v if v == V::RL_OPENGL_ES_30 as i32 => format!("#version 300 es\n{HIGH}{NEW}"),
-        v if v == V::RL_OPENGL_ES_20 as i32 => format!("#version 100\n{HIGH}{OLD}"),
+        v if v == V::RL_OPENGL_ES_30 as i32 => format!("#version 300 es\n{prec}{NEW}"),
+        v if v == V::RL_OPENGL_ES_20 as i32 => format!("#version 100\n{prec}{OLD}"),
         v if v == V::RL_OPENGL_21 as i32 => format!("#version 120\n{OLD}"),
         _ => return None,
     };
@@ -118,8 +124,8 @@ struct Program {
 }
 
 impl Program {
-    fn load(version: i32, body: &str, uniforms: &[&CStr]) -> Option<Program> {
-        let src = CString::new(source(version, body)?).ok()?;
+    fn load(version: i32, body: &str, high_precision: bool, uniforms: &[&CStr]) -> Option<Program> {
+        let src = CString::new(source(version, body, high_precision)?).ok()?;
         let shader = unsafe { ffi::LoadShaderFromMemory(std::ptr::null(), src.as_ptr()) };
         // A shader that does not compile comes back as raylib's default one.
         if shader.id == 0 || shader.id == unsafe { ffi::rlGetShaderIdDefault() } {
@@ -164,10 +170,10 @@ impl Shaders {
         let v = unsafe { ffi::rlGetVersion() };
         let [shrink, blur, show, frost] = PROGRAMS;
         Some(Shaders {
-            shrink: Program::load(v, shrink.0, shrink.1)?,
-            blur: Program::load(v, blur.0, blur.1)?,
-            show: Program::load(v, show.0, show.1)?,
-            frost: Program::load(v, frost.0, frost.1)?,
+            shrink: Program::load(v, shrink.0, shrink.1, shrink.2)?,
+            blur: Program::load(v, blur.0, blur.1, blur.2)?,
+            show: Program::load(v, show.0, show.1, show.2)?,
+            frost: Program::load(v, frost.0, frost.1, frost.2)?,
         })
     }
 }
@@ -424,7 +430,12 @@ impl Painter {
         let (x0, y0) = ((x + self.origin.0) * s, (y + self.origin.1) * s);
         let (x1, y1) = (x0 + w * s, y0 + h * s);
         let unit = |v: u8| v as f32 / 255.0;
+        let opaque = radius <= 0.0 && a >= 0.999;
         unsafe {
+            if opaque {
+                ffi::rlDrawRenderBatchActive();
+                ffi::rlDisableColorBlend();
+            }
             ffi::BeginShaderMode(frost.shader);
             frost.set(0, &[x0 * k, y0 * k, x1 * k, y1 * k]);
             frost.set(1, &[rw as f32, rh as f32, radius * s * k, 0.0]);
@@ -441,6 +452,10 @@ impl Painter {
             ffi::rlEnd();
             ffi::rlSetTexture(0);
             ffi::EndShaderMode();
+            if opaque {
+                ffi::rlDrawRenderBatchActive();
+                ffi::rlEnableColorBlend();
+            }
         }
     }
 }
@@ -460,23 +475,25 @@ mod tests {
             (V::RL_OPENGL_21, "#version 120\n"),
         ];
         for (version, first) in headers {
-            for (body, _) in PROGRAMS {
-                let src = source(version as i32, body).expect("a GL with shaders");
+            for (body, high_p, _) in PROGRAMS {
+                let src = source(version as i32, body, high_p).expect("a GL with shaders");
                 assert!(src.starts_with(first), "{version:?}: {src}");
                 assert!(src.ends_with(body));
-                // GLSL ES has no default float precision in fragment shaders.
+                // GLSL ES has no default float precision in fragment shaders:
+                // FROST_FS keeps highp for pixel coords; shrink/blur/show use mediump.
                 let es = matches!(version, V::RL_OPENGL_ES_20 | V::RL_OPENGL_ES_30);
-                assert_eq!(src.contains("precision highp float;"), es);
+                assert_eq!(src.contains("precision highp float;"), es && high_p);
+                assert_eq!(src.contains("precision mediump float;"), es);
             }
         }
-        assert!(source(V::RL_OPENGL_11 as i32, SHOW_FS).is_none());
+        assert!(source(V::RL_OPENGL_11 as i32, SHOW_FS, false).is_none());
     }
 
     /// The GL drops a uniform that the shader never reads, and with its
     /// location missing the glass would quietly turn into plain tint.
     #[test]
     fn every_uniform_is_read() {
-        for (body, uniforms) in PROGRAMS {
+        for (body, _, uniforms) in PROGRAMS {
             for u in uniforms {
                 let name = u.to_str().unwrap();
                 assert!(body.matches(name).count() >= 2, "{name} is declared but never read");
