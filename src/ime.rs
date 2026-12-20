@@ -28,6 +28,9 @@ impl Dictionaries {
 #[cfg(feature = "ime-bundled")]
 pub const BUNDLED_DICTIONARIES: Dictionaries =
     Dictionaries::new(include_bytes!("../assets/ime/zh.bin"), include_bytes!("../assets/ime/ja.bin"));
+
+#[cfg(feature = "ime-bundled")]
+pub const BUNDLED_NOTICES: &str = include_str!("../assets/ime/NOTICES.txt");
 pub const PAGE_SIZE: usize = 5;
 
 // build_ime.py writes an offset table followed by sorted "reading value ..."
