@@ -14,6 +14,9 @@ exclude = ["/web", "/docs/screenshots"]
 # letting raylib-sys build a desktop raylib, and read the handheld's controls
 # from evdev through gizlet-device-input. See build.rs.
 gizlet-os = ["raylib-sys/nobuild", "gizlet-device-input/evdev"]
+# Embed the standard Chinese Pinyin and Japanese romaji tables. Consumers that
+# provide their own Dictionaries can leave this off to avoid the ~3 MiB data.
+ime-bundled = []
 
 [dependencies]
 raylib-sys = "6.0"

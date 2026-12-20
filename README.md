@@ -155,12 +155,30 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`widgets`](src/widgets/mod.rs) | Builders: `row`, `column`, `grid`, `stack`, `text`, `button`, `icon_button`, `list_row`, `switch`, `slider`, `progress`, `tile`, `chip`, `segmented`, `tabs`, `card`, `field`, `image`, `carousel` and more, with badges and radio rows; [`draw.rs`](src/widgets/draw.rs) draws them |
 | [`shell`](src/shell.rs) | `page` (title, status, tabs, body, hint bar), `dialog`, `menu`, `picker`, `toast`, the `Nav` page stack, and the shell's strings in English and Chinese |
 | [`images`](src/images.rs) | Pictures for `image` and tile covers: decoded off the main thread, fitted and scaled to the screen's pixels with rounded corners, drawn 1:1 |
-| [`keyboard`](src/keyboard.rs) | The on-screen keyboard |
+| [`keyboard`](src/keyboard.rs) | The on-screen keyboard and optional IME composition state |
+| [`ime`](src/ime.rs) | Offline Pinyin and Japanese romaji composition, candidate navigation and dictionary-provider API |
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
 | [`paint`](src/paint.rs), [`icons`](src/icons.rs) | Drawing in logical units with an optional zoom, text fitting and wrapping, clipping, vector icons and Gizlet Sans's Phosphor icons |
 | [`media`](src/media.rs) | Media sessions for background audio on Gizlet OS: what plays, the system's commands, other apps' audio and the music volume |
 | [`platform`](src/platform/mod.rs) | Controls (Gizlet buttons and device feedback from gizlet-device-input, the mouse), font atlases, interface sounds, the clock and battery |
+
+## Offline input methods
+
+`rayui::ime` contains the composition state machine, candidate navigation and a provider API for generated dictionary tables. It does not require a language data file by default, so an app can keep its binary small and provide only the languages it ships.
+
+```rust
+use rayui::ime::{Dictionaries, Ime, ImeAction};
+use rayui::keyboard::{Keyboard, KeyboardMsg};
+
+let dictionaries = Dictionaries::new(pinyin_bytes, japanese_bytes);
+let mut keyboard = Keyboard::new("Name", "").with_ime(Ime::new(dictionaries));
+keyboard.update(KeyboardMsg::Ime(ImeAction::CycleLanguage));
+```
+
+Applications map their controller actions to `ImeAction::PreviousCandidate`, `NextCandidate`, `PreviousPage`, `NextPage`, `Commit` and `Cancel`. `Keyboard::update` keeps the committed text and editable reading separate, while `Ime::choices()` and `Ime::page()` provide the data for an app's candidate strip. `Dictionaries` uses the compact sorted tables produced by `build_ime.py` and keeps them read-only. The optional `ime-bundled` Cargo feature provides the standard Chinese Pinyin and Japanese romaji tables through `Ime::bundled()`.
+
+`Keyboard::view` remains the compact ASCII sheet used by existing apps. Apps that enable IME can add a candidate strip in their own layout, which lets a launcher choose its own compact or full-screen presentation without changing the keyboard sheet's height.
 
 ## Running the gallery
 

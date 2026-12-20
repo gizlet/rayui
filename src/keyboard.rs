@@ -10,6 +10,7 @@
 use crate::element::{Element, KeyFace, Size, Widget};
 use crate::geom::Insets;
 use crate::icons::Icon;
+use crate::ime::{Ime, ImeAction};
 use crate::platform::input::TextInput;
 use crate::shell::{ShellPart, Strings};
 use crate::theme::{Role, Theme, Type};
@@ -65,6 +66,8 @@ const SYMBOLS: [&str; 4] = ["1234567890", "!@#$%^&*()", "`~=+[]{}\\|", ";:'\",./
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyboardMsg {
     Key(Key),
+    /// An input-method action from the app's controller mapping.
+    Ime(ImeAction),
     /// Typed on a physical keyboard.
     Text(TextInput),
     /// B: deletes, or cancels when there is nothing to delete.
@@ -86,16 +89,51 @@ pub struct Keyboard {
     pub max_len: usize,
     pub shift: bool,
     pub symbols: bool,
+    /// Shared offline composition state. Applications can map their controls
+    /// to [`KeyboardMsg::Ime`] without reimplementing candidate handling.
+    pub ime: Ime,
+    /// Structured fields can opt out while keeping the same keyboard widget.
+    pub ime_enabled: bool,
 }
 
 impl Keyboard {
     pub fn new(title: impl Into<String>, text: impl Into<String>) -> Keyboard {
-        Keyboard { title: title.into(), text: text.into(), masked: false, max_len: 200, shift: false, symbols: false }
+        Keyboard {
+            title: title.into(),
+            text: text.into(),
+            masked: false,
+            max_len: 200,
+            shift: false,
+            symbols: false,
+            ime: Ime::default(),
+            ime_enabled: false,
+        }
     }
 
     pub fn masked(mut self, masked: bool) -> Keyboard {
         self.masked = masked;
+        if masked {
+            self.ime_enabled = false;
+        }
         self
+    }
+
+    /// Installs an IME state machine and enables composition for this field.
+    pub fn with_ime(mut self, ime: Ime) -> Keyboard {
+        self.ime = ime;
+        self.ime_enabled = true;
+        self
+    }
+
+    /// Enables or disables composition for this field. Passwords disable it
+    /// automatically through [`Keyboard::masked`].
+    pub fn ime_enabled(mut self, enabled: bool) -> Keyboard {
+        self.ime_enabled = enabled;
+        self
+    }
+
+    pub fn allows_ime(&self) -> bool {
+        self.ime_enabled && !self.masked
     }
 
     pub fn max_len(mut self, n: usize) -> Keyboard {
@@ -118,14 +156,30 @@ impl Keyboard {
     pub fn update(&mut self, msg: KeyboardMsg) -> Option<KeyboardEvent> {
         match msg {
             KeyboardMsg::Key(k) => return self.press(k),
+            KeyboardMsg::Ime(action) => {
+                if !self.allows_ime() {
+                    return None;
+                }
+                if action == ImeAction::Commit {
+                    self.commit_ime();
+                } else {
+                    self.ime.control(action);
+                }
+            }
             KeyboardMsg::Text(TextInput::Char(c)) => self.type_char(c),
             KeyboardMsg::Text(TextInput::Backspace) => {
-                self.text.pop();
+                self.backspace();
             }
-            KeyboardMsg::Text(TextInput::Submit) => return Some(KeyboardEvent::Submit(self.text.clone())),
-            KeyboardMsg::Text(TextInput::Cancel) => return Some(KeyboardEvent::Cancel),
+            KeyboardMsg::Text(TextInput::Submit) => return self.submit(),
+            KeyboardMsg::Text(TextInput::Cancel) => {
+                if self.allows_ime() && self.ime.composing() {
+                    self.ime.cancel();
+                } else {
+                    return Some(KeyboardEvent::Cancel);
+                }
+            }
             KeyboardMsg::Back => {
-                if self.text.pop().is_none() {
+                if !self.backspace() {
                     return Some(KeyboardEvent::Cancel);
                 }
             }
@@ -144,17 +198,60 @@ impl Keyboard {
             Key::Shift => self.shift = !self.shift,
             Key::Symbols => self.symbols = !self.symbols,
             Key::Backspace => {
-                self.text.pop();
+                self.backspace();
             }
-            Key::Space => self.type_char(' '),
-            Key::Done => return Some(KeyboardEvent::Submit(self.text.clone())),
+            Key::Space => {
+                if self.allows_ime() && self.ime.composing() {
+                    self.commit_ime();
+                } else {
+                    self.type_char(' ');
+                }
+            }
+            Key::Done => {
+                if self.allows_ime() && self.ime.composing() {
+                    self.commit_ime();
+                } else {
+                    return self.submit();
+                }
+            }
         }
         None
     }
 
     pub fn type_char(&mut self, c: char) {
+        if self.allows_ime() {
+            let _ = self.ime.input(&mut self.text, self.max_len, c);
+        } else {
+            self.literal(c);
+        }
+    }
+
+    fn literal(&mut self, c: char) {
         if !c.is_control() && self.text.chars().count() < self.max_len {
             self.text.push(c);
+        }
+    }
+
+    fn commit_ime(&mut self) {
+        if self.allows_ime() {
+            self.ime.commit(&mut self.text, self.max_len);
+        }
+    }
+
+    fn submit(&mut self) -> Option<KeyboardEvent> {
+        if self.allows_ime() && self.ime.composing() {
+            self.commit_ime();
+            None
+        } else {
+            Some(KeyboardEvent::Submit(self.text.clone()))
+        }
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.allows_ime() {
+            self.ime.backspace(&mut self.text)
+        } else {
+            self.text.pop().is_some()
         }
     }
 
@@ -188,7 +285,10 @@ impl Keyboard {
         let (m1, m2, m3, m4) = (map.clone(), map.clone(), map.clone(), map.clone());
         let sheet = column([
             text(self.title.clone()).style(Type::Title).fill_width(),
-            field(self.text.clone(), "").masked(self.masked).cursor(true).shell(ShellPart::KeyboardControl),
+            field(if self.allows_ime() { self.ime.display_text(&self.text) } else { self.text.clone() }, "")
+                .masked(self.masked)
+                .cursor(true)
+                .shell(ShellPart::KeyboardControl),
             column(rows).gap(ROW_GAP).fill_width(),
         ])
         .gap(SHEET_GAP)
@@ -211,6 +311,35 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_actions_keep_composition_out_of_committed_text_until_commit() {
+        let mut kb = Keyboard::new("t", "").with_ime(Ime::new(crate::ime::Dictionaries::empty()));
+        kb.update(KeyboardMsg::Ime(ImeAction::CycleLanguage));
+        kb.update(KeyboardMsg::Text(TextInput::Char('n')));
+        assert_eq!(kb.text, "");
+        assert_eq!(kb.ime.reading(), "n");
+        kb.update(KeyboardMsg::Ime(ImeAction::NextCandidate));
+        kb.update(KeyboardMsg::Ime(ImeAction::Commit));
+        assert_eq!(kb.text, "n");
+        assert!(kb.ime.reading().is_empty());
+        assert_eq!(kb.update(KeyboardMsg::Key(Key::Done)), Some(KeyboardEvent::Submit("n".into())));
+    }
+
+    #[test]
+    fn masked_and_opted_out_fields_remain_literal() {
+        let mut masked =
+            Keyboard::new("password", "").masked(true).with_ime(Ime::new(crate::ime::Dictionaries::empty()));
+        masked.update(KeyboardMsg::Text(TextInput::Char('n')));
+        assert_eq!(masked.text, "n");
+        assert!(!masked.allows_ime());
+
+        let mut plain =
+            Keyboard::new("path", "").with_ime(Ime::new(crate::ime::Dictionaries::empty())).ime_enabled(false);
+        plain.update(KeyboardMsg::Text(TextInput::Char('n')));
+        assert_eq!(plain.text, "n");
+        assert!(!plain.allows_ime());
+    }
 
     #[test]
     fn the_sheet_fits_a_short_screen_at_touch_density() {
