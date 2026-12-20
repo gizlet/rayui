@@ -416,14 +416,22 @@ fn list_row(
     let cap = p.theme.text(Type::Caption);
     let text_c = disabled(p, accent.unwrap_or(c.on_surface), s);
     // The trailing control's visual width from `right`, so the badge and label stop cleanly short of it.
-    let value_max = (r.w * 0.45).max(0.0);
-    let slider_text_max = (r.w * 0.18).clamp(48.0, 120.0);
+    let bw = badge.map_or(0.0, |b| badge_width(p, b) + 12.0);
+    let gap = if badge.is_some() { 12.0 } else { 16.0 };
+    let available = (right - lx - bw - gap).max(0.0);
+    // Reserve a short label before spending the rest on values, arrows or the slider.
+    let value_room = (available - 40.0).max(0.0);
+    let value_max = (r.w * 0.45).max(0.0).min(value_room);
+    let slider_w = (r.w * 0.42).min(340.0);
+    let slider_text_max = (r.w * 0.18).clamp(48.0, 120.0).min((value_room - slider_w - 22.0).max(0.0));
     let slider_fit = match trailing {
-        Trailing::Slider(_, Some(t)) => Some(p.fit(t, slider_text_max, cap.size + 2.0, Weight::Regular)),
+        Trailing::Slider(_, Some(t)) => {
+            Some(p.fit(t, slider_text_max, cap.size + 2.0, Weight::Regular)).filter(|v| !v.is_empty())
+        }
         _ => None,
     };
     let choice_fit = match trailing {
-        Trailing::Choice(v) => Some(p.fit(v, value_max, body.size, Weight::Bold)),
+        Trailing::Choice(v) => Some(p.fit(v, value_max.min((value_room - 44.0).max(0.0)), body.size, Weight::Bold)),
         _ => None,
     };
     let tw = match trailing {
@@ -432,9 +440,8 @@ fn list_row(
         Trailing::Check(_) | Trailing::Radio(_) | Trailing::Spinner => 24.0,
         Trailing::Switch(_) => 60.0,
         Trailing::Slider(..) => {
-            let bw = (r.w * 0.42).min(340.0);
-            let label_w = slider_fit.as_deref().map_or(12.0, |t| p.measure(t, cap.size + 2.0, Weight::Regular) + 22.0);
-            bw + label_w
+            let label_w = slider_fit.as_deref().map_or(22.0, |t| p.measure(t, cap.size + 2.0, Weight::Regular) + 22.0);
+            slider_w + label_w
         }
         Trailing::Value(v) => p.measure(v, body.size, body.weight).min(value_max),
         Trailing::Choice(_) => {
@@ -442,10 +449,7 @@ fn list_row(
             vw + 44.0
         }
     };
-    let trailing_gap = if tw > 0.0 { 16.0 } else { 0.0 };
-    let bw = badge.map_or(0.0, |b| badge_width(p, b) + 12.0);
-    let badge_gap = if badge.is_some() && tw > 0.0 { 12.0 } else { trailing_gap };
-    let label_w = (right - lx - tw - bw - badge_gap).max(40.0);
+    let label_w = (right - lx - tw - bw - if tw > 0.0 { gap } else { 0.0 }).max(0.0);
     let (label_cy, detail_cy) = match detail {
         Some(_) => (cy - cap.size * 0.62, cy + body.size * 0.62),
         None => (cy, cy),
@@ -471,12 +475,11 @@ fn list_row(
         }
         Trailing::Switch(_) => switch(p, right - 60.0, cy, cx.anim, s),
         Trailing::Slider(v, _) => {
-            let bw = (r.w * 0.42).min(340.0);
-            let bx = right - bw;
+            let bx = right - slider_w;
             if let Some(t) = slider_fit.as_deref() {
                 p.text_right(t, bx - 22.0, cy, cap.size + 2.0, Weight::Regular, c.on_surface_variant);
             }
-            slider(p, bx, cy, (bw - 12.0).max(0.0), *v, s);
+            slider(p, bx, cy, (slider_w - 12.0).max(0.0), *v, s);
         }
         Trailing::Choice(_) => {
             let v = choice_fit.as_deref().unwrap_or("");

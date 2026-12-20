@@ -355,7 +355,7 @@ pub trait Measure {
     fn text_width(&mut self, text: &str, size: f32, weight: Weight) -> f32;
 }
 
-/// `text` shortened with an ellipsis to fit `max_w`.
+/// `text` shortened with an ellipsis to fit `max_w`, or empty if even the ellipsis won't fit.
 pub fn fit(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weight) -> String {
     if m.text_width(text, size, weight) <= max_w {
         return text.to_string();
@@ -378,6 +378,9 @@ pub fn fit(m: &mut dyn Measure, text: &str, max_w: f32, size: f32, weight: Weigh
         } else {
             hi = mid - 1;
         }
+    }
+    if lo == 0 && m.text_width("…", size, weight) > max_w {
+        return String::new();
     }
     let prefix = if lo > 0 { text[..ends[lo - 1]].trim_end() } else { "" };
     let mut out = String::with_capacity(prefix.len() + 3);
@@ -1929,6 +1932,14 @@ mod tests {
         // Explicit empty paragraphs still stay blank.
         let lines = wrap(&mut Mono, "a\n\nb", 40.0, 10.0, Weight::Regular);
         assert_eq!(lines, ["a", "", "b"]);
+    }
+
+    #[test]
+    fn fit_returns_empty_when_even_the_ellipsis_would_overflow() {
+        for available in [0.0, 4.99] {
+            assert_eq!(fit(&mut Mono, "abc", available, 10.0, Weight::Regular), "");
+        }
+        assert_eq!(fit(&mut Mono, "abc", 5.0, 10.0, Weight::Regular), "…");
     }
 
     #[test]
