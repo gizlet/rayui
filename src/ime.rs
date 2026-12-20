@@ -211,9 +211,7 @@ impl Ime {
                 }
                 self.cancel();
             }
-            ImeAction::Commit => {
-                let _ = self.composing();
-            }
+            ImeAction::Commit => return false,
             ImeAction::SelectCandidate(index) => {
                 if index >= self.choices.len() {
                     return false;
