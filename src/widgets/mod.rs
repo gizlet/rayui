@@ -24,7 +24,8 @@ pub fn column<M>(children: impl IntoIterator<Item = Element<M>>) -> Element<M> {
     Element::container(Container::Flex(Axis::Column), children.into_iter().collect())
 }
 
-/// Rows of `columns` equal cells.
+/// Rows of `columns` equal-width cells. Each row is as tall as its tallest child.
+/// Shorter children are centered vertically. Use [`Element::fill_height`] to stretch them.
 pub fn grid<M>(columns: usize, children: Vec<Element<M>>) -> Element<M> {
     Element::container(Container::Grid { columns }, children)
 }

@@ -300,14 +300,6 @@ fn grid_child_width<M>(c: &Element<M>, cell: f32) -> f32 {
     }
 }
 
-/// The height a grid child gets in a row: its fixed or maximum height, at most the row's.
-fn grid_child_height<M>(c: &Element<M>, row_h: f32) -> f32 {
-    match c.height {
-        Size::Fixed(v) => clamp_h(c, v).min(row_h),
-        _ => clamp_h(c, row_h),
-    }
-}
-
 fn row_height<M>(row: &[Element<M>], cell: f32, cx: &mut LayoutCx) -> f32 {
     row.iter()
         .map(|c| match c.height {
@@ -446,7 +438,14 @@ fn arrange<'a, M>(
                         Align::End => cell - w,
                     };
                     let x = inner.x + k as f32 * (cell + el.gap) + slack;
-                    place(i, c, Rect::new(x, inner.y + y - offset, w, grid_child_height(c, h)), cx, out);
+                    // The tallest child determines the row stride. Only Fill stretches to it.
+                    let child_h = match c.height {
+                        Size::Fit => measure(c, w, cx).1.min(h),
+                        Size::Fixed(v) => clamp_h(c, v).min(h),
+                        Size::Fill(_) => clamp_h(c, h),
+                    };
+                    let top = inner.y + y - offset + (h - child_h) * 0.5;
+                    place(i, c, Rect::new(x, top, w, child_h), cx, out);
                 }
                 y += h + el.gap;
                 rows += 1;
@@ -855,6 +854,32 @@ pub(crate) mod tests {
             let l = lay(&el, 400.0, 600.0);
             assert_eq!(rect_of(&l, 1).w, 40.0);
         }
+    }
+
+    #[test]
+    fn grid_centers_natural_heights_without_stretching_images_or_button_targets() {
+        let el: Element<u8> = grid(
+            4,
+            vec![
+                image("missing.png").aspect(2.0),
+                button("OK").on_press(1),
+                spacer().height(Size::Fixed(200.0)),
+                spacer().fill_height(),
+                text("next row"),
+            ],
+        )
+        .gap(8.0)
+        .fill();
+        let l = lay(&el, 664.0, 400.0);
+        let art = rect_of(&l, 1);
+        let button = rect_of(&l, 2);
+        assert_eq!(art, Rect::new(0.0, 60.0, 160.0, 80.0));
+        assert_eq!(button.h, Theme::default().density.control_height);
+        assert_eq!(button.cy(), art.cy());
+        assert_eq!(l.hit(button.cx(), button.cy()), Some(2));
+        assert_eq!(l.hit(button.cx(), button.y - 4.0), None);
+        assert_eq!(rect_of(&l, 4).h, 200.0);
+        assert_eq!(rect_of(&l, 5).y, 208.0);
     }
 
     #[test]
