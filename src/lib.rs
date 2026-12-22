@@ -55,6 +55,7 @@ pub mod focus;
 pub mod geom;
 pub mod icons;
 pub mod images;
+pub mod ime;
 pub mod keyboard;
 pub mod layout;
 pub mod media;
@@ -75,6 +76,7 @@ pub mod prelude {
     pub use crate::geom::{Dir, Insets, Rect};
     pub use crate::icons::Icon;
     pub use crate::images::{Fit, ImageSource};
+    pub use crate::ime::{Candidate, Dictionaries, Ime, ImeAction, Mode};
     pub use crate::keyboard::{Keyboard, KeyboardEvent, KeyboardMsg};
     pub use crate::paint::Painter;
     pub use crate::platform::fonts::Weight;

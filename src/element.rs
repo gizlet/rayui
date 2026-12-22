@@ -283,8 +283,10 @@ pub struct Handlers<M> {
     pub(crate) secondary: Option<(M, String)>,
     pub(crate) tertiary: Option<(M, String)>,
     pub(crate) menu: Option<(M, String)>,
+    pub(crate) select_btn: Option<(M, String)>,
     pub(crate) back: Option<(M, Option<String>)>,
     pub(crate) page: Option<(StepFn<M>, Option<String>)>,
+    pub(crate) trigger: Option<(StepFn<M>, Option<String>)>,
     pub(crate) text: Option<TextFn<M>>,
     /// A pointer click only; never focusable (a dialog's scrim).
     pub(crate) tap: Option<M>,
@@ -300,8 +302,10 @@ impl<M> Default for Handlers<M> {
             secondary: None,
             tertiary: None,
             menu: None,
+            select_btn: None,
             back: None,
             page: None,
+            trigger: None,
             text: None,
             tap: None,
         }
@@ -524,7 +528,7 @@ impl<M> Element<M> {
         self
     }
 
-    /// The X button on the focused element.
+    /// The X button on the focused element, or anywhere inside this element.
     pub fn on_secondary(mut self, msg: M, hint: impl Into<String>) -> Self {
         self.on.secondary = Some((msg, hint.into()));
         self
@@ -539,6 +543,12 @@ impl<M> Element<M> {
     /// Start anywhere inside this element.
     pub fn on_menu(mut self, msg: M, hint: impl Into<String>) -> Self {
         self.on.menu = Some((msg, hint.into()));
+        self
+    }
+
+    /// Select anywhere inside this element.
+    pub fn on_select(mut self, msg: M, hint: impl Into<String>) -> Self {
+        self.on.select_btn = Some((msg, hint.into()));
         self
     }
 
@@ -559,6 +569,24 @@ impl<M> Element<M> {
         self
     }
 
+    /// Like [`Element::on_page`], with the L/R hint reading `hint`.
+    pub fn on_page_hint(mut self, f: impl Fn(i8) -> M + 'static, hint: impl Into<String>) -> Self {
+        self.on.page = Some((Rc::new(f), Some(hint.into())));
+        self
+    }
+
+    /// L2 (-1) and R2 (1) anywhere inside this element.
+    pub fn on_trigger(mut self, f: impl Fn(i8) -> M + 'static) -> Self {
+        self.on.trigger = Some((Rc::new(f), None));
+        self
+    }
+
+    /// Pointer-only click handler; never takes D-pad focus.
+    pub(crate) fn on_tap(mut self, msg: M) -> Self {
+        self.on.tap = Some(msg);
+        self
+    }
+
     /// Typing on a physical keyboard while this element is on screen.
     pub fn on_text(mut self, f: impl Fn(TextInput) -> M + 'static) -> Self {
         self.on.text = Some(Rc::new(f));
@@ -571,7 +599,7 @@ impl<M> Element<M> {
                 || self.on.press.is_some()
                 || self.on.change.is_some()
                 || self.on.adjust.is_some()
-                || self.on.secondary.is_some()
+                || (self.on.secondary.is_some() && self.layer == Layer::Normal && !self.focus_scope)
                 || matches!(self.widget, Widget::Carousel { .. }))
     }
 }

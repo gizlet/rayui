@@ -187,11 +187,20 @@ impl Script {
             "y" => Action::Tertiary,
             "l" => Action::Page(-1),
             "r" => Action::Page(1),
+            "l2" => Action::Trigger(-1),
+            "r2" => Action::Trigger(1),
             "start" => Action::Menu,
+            "select" => Action::Select,
             "quit" => return Some(Step::Quit),
             s => {
                 if let Some(path) = step.strip_prefix("shot:") {
                     return Some(Step::Shot(path.to_string()));
+                }
+                if let Some(text) = step.strip_prefix("type:") {
+                    for ch in text.chars() {
+                        input.text.push(crate::platform::input::TextInput::Char(ch));
+                    }
+                    return None;
                 }
                 if let Some(n) = s.strip_prefix("wait:").and_then(|n| n.parse().ok()) {
                     self.wait = n;
@@ -355,7 +364,7 @@ pub fn run<A: App>(app: A) {
     let mut seed = app.seed_text();
     let strings = Strings::current();
     seed.push(format!(
-        "{}{}{}{}{}{}{}{}{}{}0123456789:%×←→•…+",
+        "{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}ABC拼音かなSELECT0123456789:%×←→‹›•…+",
         strings.select,
         strings.back,
         strings.change,
@@ -365,7 +374,14 @@ pub fn run<A: App>(app: A) {
         strings.space,
         strings.done,
         strings.delete,
-        strings.browse
+        strings.browse,
+        strings.ime_switch(),
+        strings.ime_commit(),
+        strings.ime_choose(),
+        strings.ime_pages(),
+        strings.ime_too_long(),
+        strings.ime_pinyin_hint(),
+        strings.ime_romaji_hint(),
     ));
     let fonts = Fonts::new(seed.iter().map(String::as_str));
     let theme = app.theme();

@@ -112,6 +112,66 @@ impl Strings {
         static CURRENT: std::sync::OnceLock<Strings> = std::sync::OnceLock::new();
         *CURRENT.get_or_init(Strings::from_env)
     }
+
+    fn is_zh(&self) -> bool {
+        self.select == Strings::ZH.select
+    }
+
+    pub fn ime_switch(&self) -> &'static str {
+        if self.is_zh() {
+            "输入法"
+        } else {
+            "Input"
+        }
+    }
+
+    pub fn ime_commit(&self) -> &'static str {
+        if self.is_zh() {
+            "上屏"
+        } else {
+            "Insert"
+        }
+    }
+
+    pub fn ime_choose(&self) -> &'static str {
+        if self.is_zh() {
+            "选词"
+        } else {
+            "Choose"
+        }
+    }
+
+    pub fn ime_pages(&self) -> &'static str {
+        if self.is_zh() {
+            "翻页"
+        } else {
+            "Page"
+        }
+    }
+
+    pub fn ime_too_long(&self) -> &'static str {
+        if self.is_zh() {
+            "超出长度"
+        } else {
+            "Too long"
+        }
+    }
+
+    pub fn ime_pinyin_hint(&self) -> &'static str {
+        if self.is_zh() {
+            "输入拼音，ü 用 v"
+        } else {
+            "Type pinyin (v for ü)"
+        }
+    }
+
+    pub fn ime_romaji_hint(&self) -> &'static str {
+        if self.is_zh() {
+            "输入罗马字，长音用 -"
+        } else {
+            "Type romaji (- for ー)"
+        }
+    }
 }
 
 /// A page: build it, then turn it into an element with `.into()`.
@@ -275,6 +335,9 @@ pub enum ShellPart {
     /// An on-screen keyboard's keys and field: as tall as the density's
     /// controls, or less when the screen is too short for the sheet.
     KeyboardControl,
+    /// Same as [`ShellPart::KeyboardControl`], reserving space for the IME
+    /// candidate strip and compact hint line.
+    KeyboardControlIme,
     /// Where a menu's or picker's sheet may go: above the hint bar, below the
     /// top bar, inside the margins.
     SheetArea,
@@ -308,6 +371,9 @@ impl ShellPart {
             ShellPart::SheetTitle => el.padding = Insets { top: 0.0, right: d.padding, bottom: 6.0, left: d.padding },
             ShellPart::KeyboardControl => {
                 el.height = Size::Fixed(crate::keyboard::control_height(theme, crate::app::viewport().1))
+            }
+            ShellPart::KeyboardControlIme => {
+                el.height = Size::Fixed(crate::keyboard::control_height_ime(theme, crate::app::viewport().1))
             }
         }
     }

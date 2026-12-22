@@ -33,6 +33,8 @@ pub enum Action {
     Adjust(f32),
     /// L1 and R1: the previous (-1) or next (1) tab or page.
     Page(i8),
+    /// L2 and R2: fast paging or secondary stepping (-1 / 1).
+    Trigger(i8),
     /// X: the focused element's secondary action, such as starring it.
     Secondary,
     /// Y: a page-wide action, such as search or refresh.
@@ -269,6 +271,7 @@ enum Held {
     Activate,
     Back,
     Page(i8),
+    Trigger(i8),
     Secondary,
     Tertiary,
     Menu,
@@ -277,7 +280,7 @@ enum Held {
 
 impl Held {
     /// Every held control, in the order its actions are reported.
-    const ORDER: [Held; 12] = [
+    const ORDER: [Held; 14] = [
         Held::Move(Dir::Up),
         Held::Move(Dir::Down),
         Held::Move(Dir::Left),
@@ -288,6 +291,8 @@ impl Held {
         Held::Tertiary,
         Held::Page(-1),
         Held::Page(1),
+        Held::Trigger(-1),
+        Held::Trigger(1),
         Held::Menu,
         Held::Select,
     ];
@@ -298,6 +303,7 @@ impl Held {
             Held::Activate => Action::Activate,
             Held::Back => Action::Back,
             Held::Page(p) => Action::Page(p),
+            Held::Trigger(t) => Action::Trigger(t),
             Held::Secondary => Action::Secondary,
             Held::Tertiary => Action::Tertiary,
             Held::Menu => Action::Menu,
@@ -325,6 +331,8 @@ fn held_of(pad: &RawPad, stick: f32, out: &mut Vec<Held>) {
         (Held::Tertiary, pad.down(Button::Y)),
         (Held::Page(-1), pad.down(Button::L1)),
         (Held::Page(1), pad.down(Button::R1)),
+        (Held::Trigger(-1), pad.down(Button::L2)),
+        (Held::Trigger(1), pad.down(Button::R2)),
         (Held::Menu, pad.down(Button::Start)),
         (Held::Select, pad.down(Button::Select)),
     ];
