@@ -492,7 +492,8 @@ impl Keyboard {
         let mut bar_children = vec![row(pills).gap(8.0).align(Align::Center).width(Size::Fill(1.0))];
         if self.ime.too_long() {
             bar_children.push(text(s.ime_too_long()).text_style(TextStyle::new(19.0, Weight::Bold)).role(Role::Error));
-        } else if self.ime.choices().len() > PAGE_SIZE {
+        }
+        if self.ime.choices().len() > PAGE_SIZE {
             let pages = self.ime.choices().len().div_ceil(PAGE_SIZE);
             let current = selected / PAGE_SIZE + 1;
             let pager_btn = |glyph: &'static str, action: ImeAction| {
@@ -736,6 +737,48 @@ mod tests {
             step(&mut kb, &mut rt, Input { actions: vec![Action::Menu], ..Input::default() }),
             Some(KeyboardEvent::Submit("日本語".into()))
         );
+    }
+
+    #[test]
+    fn pager_remains_clickable_after_too_long_rejection() {
+        use crate::layout::tests::lay;
+        use crate::platform::input::{Input, Pointer};
+        use crate::runtime::{apply_density, Runtime};
+
+        let theme = Theme::default();
+        let mut rt = Runtime::new();
+        let mut kb = ime_keyboard("Short", "").max_len(1);
+        kb.update(KeyboardMsg::Ime(ImeAction::SetMode(Mode::Pinyin)));
+        for c in "nihao".chars() {
+            kb.update(KeyboardMsg::Text(TextInput::Char(c)));
+        }
+        // Committing the 2-char "你好" exceeds max_len(1) and sets too_long.
+        kb.update(KeyboardMsg::Ime(ImeAction::Commit));
+        assert!(kb.ime.too_long());
+        assert!(kb.text.is_empty());
+
+        // The pager stays visible alongside the error so pointer users can still page.
+        let mut el = kb.view(|m| m);
+        apply_density(&mut el, &theme);
+        let l = lay(&el, 960.0, 720.0);
+        let next_rect = l
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.el.widget, Widget::Text { text, .. } if text == "›"))
+            .expect("pager next button stays rendered while too_long")
+            .rect;
+        let click_next = Input {
+            pointer: vec![
+                Pointer::Down { id: 0, x: next_rect.cx(), y: next_rect.cy() },
+                Pointer::Up { id: 0, x: next_rect.cx(), y: next_rect.cy() },
+            ],
+            ..Input::default()
+        };
+        for m in rt.process(&l, &click_next, &theme, 0.0) {
+            kb.update(m);
+        }
+        assert!(!kb.ime.too_long());
+        assert!(kb.ime.selected() >= PAGE_SIZE);
     }
 
     #[test]

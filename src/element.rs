@@ -599,10 +599,7 @@ impl<M> Element<M> {
                 || self.on.press.is_some()
                 || self.on.change.is_some()
                 || self.on.adjust.is_some()
-                || (self.on.secondary.is_some()
-                    && self.children.is_empty()
-                    && self.layer == Layer::Normal
-                    && !self.focus_scope)
+                || (self.on.secondary.is_some() && self.layer == Layer::Normal && !self.focus_scope)
                 || matches!(self.widget, Widget::Carousel { .. }))
     }
 }

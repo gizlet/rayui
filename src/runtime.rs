@@ -2252,6 +2252,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn container_with_only_secondary_action_stays_focusable() {
+        let el: Element<Msg> = column([card(text("Item")).on_secondary(Msg::Press(7), "Options")]).fill();
+        let l = lay(&el, 400.0, 300.0);
+        let mut rt = Runtime::new();
+        let theme = Theme::default();
+        assert_eq!(rt.process(&l, &input(&[Action::Secondary]), &theme, 0.0), [Msg::Press(7)]);
+    }
+
     fn click_at(x: f32, y: f32) -> Input {
         Input { pointer: vec![Pointer::Down { id: 0, x, y }, Pointer::Up { id: 0, x, y }], ..Input::default() }
     }
