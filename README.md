@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.9.4" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.10.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -155,7 +155,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 | [`widgets`](src/widgets/mod.rs) | Builders: `row`, `column`, `grid`, `stack`, `text`, `button`, `icon_button`, `list_row`, `switch`, `slider`, `progress`, `tile`, `chip`, `segmented`, `tabs`, `card`, `field`, `image`, `carousel` and more, with badges and radio rows; [`draw.rs`](src/widgets/draw.rs) draws them |
 | [`shell`](src/shell.rs) | `page` (title, status, tabs, body, hint bar), `dialog`, `menu`, `picker`, `toast`, the `Nav` page stack, and the shell's strings in English and Chinese |
 | [`images`](src/images.rs) | Pictures for `image` and tile covers: decoded off the main thread, fitted and scaled to the screen's pixels with rounded corners, drawn 1:1 |
-| [`keyboard`](src/keyboard.rs) | The on-screen keyboard and optional IME composition state |
+| [`keyboard`](src/keyboard.rs) | The on-screen keyboard with built-in offline Chinese and Japanese input methods |
 | [`ime`](src/ime.rs) | Offline Pinyin and Japanese romaji composition, candidate navigation and dictionary-provider API |
 | [`layout`](src/layout.rs), [`focus`](src/focus.rs), [`runtime`](src/runtime.rs) | Layout, spatial focus navigation, hit testing, state kept between frames, hints |
 | [`theme`](src/theme.rs) | Design tokens and the dark and light schemes |
@@ -165,7 +165,20 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 
 ## Offline input methods
 
-`rayui::ime` contains the composition state machine, candidate navigation and a provider API for generated dictionary tables. It does not require a language data file by default, so an app can keep its binary small and provide only the languages it ships.
+`Keyboard::view` ships with built-in offline Chinese Pinyin (`拼音`) and Japanese romaji (`かな`) input methods powered by `rayui::ime` and the default `ime-bundled` feature. Any app using `Keyboard::new(title, text)` gets them automatically:
+
+- **Select** (or clicking `ABC` / `拼音` / `かな`) cycles or picks the input mode.
+- **L1 / R1** choose candidates; **L2 / R2** (or clicking `‹` / `›`) turn candidate pages.
+- **Y**, **Space**, **Start**, or clicking a candidate commits it; **X** cancels the pending reading; **B** deletes a reading character before touching committed text.
+- Password fields (`Keyboard::masked(true)`) and structured ASCII fields (`Keyboard::ime_enabled(false)`) stay literal and hide the switcher.
+
+Apps that do not use the on-screen keyboard — or that supply their own generated tables — can disable the bundled dictionaries (~2.9 MiB) with `default-features = false`:
+
+```toml
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.10.0", default-features = false }
+```
+
+Self-drawn apps and custom layouts can also drive [`rayui::ime::Ime`](src/ime.rs) directly (with `Ime::bundled()` or custom [`Dictionaries`](src/ime.rs) built by [`build_ime.py`](build_ime.py)):
 
 ```rust
 use rayui::ime::{Dictionaries, Ime, ImeAction};
@@ -175,10 +188,6 @@ let dictionaries = Dictionaries::new(pinyin_bytes, japanese_bytes);
 let mut keyboard = Keyboard::new("Name", "").with_ime(Ime::new(dictionaries));
 keyboard.update(KeyboardMsg::Ime(ImeAction::CycleLanguage));
 ```
-
-Applications map their controller actions to `ImeAction::PreviousCandidate`, `NextCandidate`, `PreviousPage`, `NextPage`, `Commit` and `Cancel`. `Keyboard::update` keeps the committed text and editable reading separate, while `Ime::choices()` and `Ime::page()` provide the data for an app's candidate strip. `Dictionaries` uses the compact sorted tables produced by `build_ime.py` and keeps them read-only. The optional `ime-bundled` Cargo feature provides the standard Chinese Pinyin and Japanese romaji tables through `Ime::bundled()`.
-
-`Keyboard::view` remains the compact ASCII sheet used by existing apps. Apps that enable IME can add a candidate strip in their own layout, which lets a launcher choose its own compact or full-screen presentation without changing the keyboard sheet's height.
 
 ## Running the gallery
 

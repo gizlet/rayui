@@ -525,8 +525,9 @@ impl Runtime {
                     }
                 }
                 Action::Secondary => {
-                    let acting = focus.map(|i| self.acting(layout, i));
-                    if let Some((m, _)) = acting.and_then(|i| layout.nodes[i].el.on.secondary.as_ref()) {
+                    if let Some((m, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.secondary.as_ref())
+                    {
                         msgs.push(m.clone());
                         self.sounds.push(Sfx::Confirm);
                     }
@@ -542,6 +543,14 @@ impl Runtime {
                 Action::Page(d) => {
                     if let Some((f, _)) =
                         self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.page.as_ref())
+                    {
+                        msgs.push(f(d));
+                        self.sounds.push(Sfx::Tab);
+                    }
+                }
+                Action::Trigger(d) => {
+                    if let Some((f, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.trigger.as_ref())
                     {
                         msgs.push(f(d));
                         self.sounds.push(Sfx::Tab);
@@ -563,7 +572,14 @@ impl Runtime {
                         self.sounds.push(Sfx::Confirm);
                     }
                 }
-                Action::Select => {}
+                Action::Select => {
+                    if let Some((m, _)) =
+                        self.scope_handler(layout, focus.map(|i| self.acting(layout, i)), |e| e.on.select_btn.as_ref())
+                    {
+                        msgs.push(m.clone());
+                        self.sounds.push(Sfx::Tab);
+                    }
+                }
             }
         }
         if !input.text.is_empty() {
@@ -811,7 +827,7 @@ impl Runtime {
                     self.sounds.push(Sfx::Move);
                 } else if let Some(m) = &n.el.on.tap {
                     msgs.push(m.clone());
-                    self.sounds.push(Sfx::Back);
+                    self.sounds.push(if matches!(n.el.widget, Widget::Scrim) { Sfx::Back } else { Sfx::Confirm });
                 } else if let Some((m, _)) = &n.el.on.press {
                     msgs.push(m.clone());
                     self.sounds.push(press_sound(&n.el.widget));
@@ -1023,16 +1039,19 @@ impl Runtime {
         if let Some(l) = find(&|e| e.on.page.as_ref().map(|p| p.1.clone())) {
             out.push(hint(Glyph::Page, l.unwrap_or_else(|| strings.switch_tab.into())));
         }
+        if let Some(l) = find(&|e| e.on.select_btn.as_ref().map(|m| Some(m.1.clone()))) {
+            out.push(hint(Glyph::Select, l.unwrap_or_default()));
+        }
         if let Some(l) = find(&|e| e.on.menu.as_ref().map(|m| Some(m.1.clone()))) {
             out.push(hint(Glyph::Menu, l.unwrap_or_default()));
         }
         if let Some(l) = find(&|e| e.on.tertiary.as_ref().map(|m| Some(m.1.clone()))) {
             out.push(hint(Glyph::Tertiary, l.unwrap_or_default()));
         }
+        if let Some(l) = find(&|e| e.on.secondary.as_ref().map(|m| Some(m.1.clone()))) {
+            out.push(hint(Glyph::Secondary, l.unwrap_or_default()));
+        }
         if let Some(el) = focus.map(|i| layout.nodes[i].el) {
-            if let Some((_, l)) = &el.on.secondary {
-                out.push(hint(Glyph::Secondary, l.clone()));
-            }
             if el.on.change.is_some() || el.on.adjust.is_some() {
                 out.push(hint(Glyph::Adjust, strings.change.into()));
             }

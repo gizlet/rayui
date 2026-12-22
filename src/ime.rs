@@ -1,5 +1,9 @@
-//! Offline input for both Launcher keyboards. Only committed text belongs in
-//! a profile, path or search query. Rebuild candidates on edits, never on draw.
+//! Offline multilingual input method (Chinese Pinyin and Japanese romaji).
+//!
+//! Only committed text belongs in an app's field value; the editable reading
+//! and candidate list live inside [`Ime`] and are rebuilt on edits, never on
+//! draw. Applications can use the bundled tables (`ime-bundled`, enabled by
+//! default) or supply their own generated [`Dictionaries`].
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -22,6 +26,18 @@ impl Dictionaries {
 
     pub const fn empty() -> Self {
         Self { pinyin: &[], japanese: &[] }
+    }
+
+    pub const fn has_pinyin(&self) -> bool {
+        self.pinyin.len() >= 8
+    }
+
+    pub const fn has_japanese(&self) -> bool {
+        self.japanese.len() >= 8
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        !self.has_pinyin() && !self.has_japanese()
     }
 }
 
@@ -79,13 +95,20 @@ fn lookup(data: &'static [u8], key: &str) -> Option<&'static str> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImeAction {
-    /// Cycle Latin, Pinyin and Japanese romaji input.
+    /// Cycle through the available input modes (Latin, Pinyin, Japanese romaji).
     CycleLanguage,
+    /// Switch directly to a specific input mode (ignored if its table is absent).
+    SetMode(Mode),
     PreviousCandidate,
     NextCandidate,
     PreviousPage,
     NextPage,
     SelectCandidate(usize),
+    /// Select candidate `index` and commit it (handled by [`crate::keyboard::Keyboard::update`]
+    /// or [`Ime::commit_candidate`]).
+    CommitCandidate(usize),
+    /// Commit the currently highlighted candidate (handled by [`crate::keyboard::Keyboard::update`]
+    /// or [`Ime::commit`]).
     Commit,
     Cancel,
 }
@@ -96,6 +119,16 @@ pub enum Mode {
     Latin,
     Pinyin,
     Romaji,
+}
+
+impl Mode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Mode::Latin => "ABC",
+            Mode::Pinyin => "拼音",
+            Mode::Romaji => "かな",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,7 +152,7 @@ impl Default for Ime {
     fn default() -> Self {
         #[cfg(feature = "ime-bundled")]
         {
-            return Self::bundled();
+            Self::bundled()
         }
         #[cfg(not(feature = "ime-bundled"))]
         {
@@ -149,16 +182,52 @@ impl Ime {
         self.dictionaries
     }
 
+    /// Whether at least one non-Latin dictionary is loaded.
+    pub fn has_languages(&self) -> bool {
+        !self.dictionaries.is_empty()
+    }
+
+    /// Whether `mode` is supported by the loaded dictionaries.
+    pub fn supports(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::Latin => true,
+            Mode::Pinyin => self.dictionaries.has_pinyin(),
+            Mode::Romaji => self.dictionaries.has_japanese(),
+        }
+    }
+
+    /// The input modes available with the loaded dictionaries, in cycle order.
+    pub fn available_modes(&self) -> Vec<Mode> {
+        let mut modes = vec![Mode::Latin];
+        if self.dictionaries.has_pinyin() {
+            modes.push(Mode::Pinyin);
+        }
+        if self.dictionaries.has_japanese() {
+            modes.push(Mode::Romaji);
+        }
+        modes
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    pub fn label(&self) -> &'static str {
-        match self.mode {
-            Mode::Latin => "ABC",
-            Mode::Pinyin => "拼音",
-            Mode::Romaji => "かな",
+    /// Switches directly to `mode` if supported, cancelling any pending draft.
+    pub fn set_mode(&mut self, mode: Mode) -> bool {
+        if !self.supports(mode) {
+            return false;
         }
+        if self.mode != mode || self.composing() {
+            self.cancel();
+            self.mode = mode;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.mode.label()
     }
 
     pub fn reading(&self) -> &str {
@@ -193,30 +262,38 @@ impl Ime {
         self.too_long
     }
 
-    /// Keys shared by the full-size grid and the live search drawer. L/R and
-    /// the triggers retain their usual actions when no syllable is pending.
+    /// Keys shared by on-screen keyboards and live search bars. L/R and
+    /// triggers retain their usual actions when no syllable is pending.
+    ///
+    /// [`ImeAction::Commit`] and [`ImeAction::CommitCandidate`] require the
+    /// destination text buffer and return `false` here; handle them through
+    /// [`Ime::commit`], [`Ime::commit_candidate`], or
+    /// [`crate::keyboard::Keyboard::update`].
     pub fn control(&mut self, action: ImeAction) -> bool {
         match action {
             ImeAction::CycleLanguage => {
+                let modes = self.available_modes();
+                if modes.len() <= 1 {
+                    return false;
+                }
+                let pos = modes.iter().position(|&m| m == self.mode).unwrap_or(0);
                 self.cancel();
-                self.mode = match self.mode {
-                    Mode::Latin => Mode::Pinyin,
-                    Mode::Pinyin => Mode::Romaji,
-                    Mode::Romaji => Mode::Latin,
-                };
+                self.mode = modes[(pos + 1) % modes.len()];
             }
+            ImeAction::SetMode(mode) => return self.set_mode(mode),
             ImeAction::Cancel => {
                 if !self.composing() {
                     return false;
                 }
                 self.cancel();
             }
-            ImeAction::Commit => return false,
+            ImeAction::Commit | ImeAction::CommitCandidate(_) => return false,
             ImeAction::SelectCandidate(index) => {
                 if index >= self.choices.len() {
                     return false;
                 }
                 self.selected = index;
+                self.too_long = false;
                 return true;
             }
             _ if !self.composing() => return false,
@@ -239,6 +316,15 @@ impl Ime {
     /// Commits the highlighted candidate to `text`, leaving any unconsumed
     /// spelling editable when a shorter candidate was selected.
     pub fn commit(&mut self, text: &mut String, limit: usize) -> bool {
+        self.accept(text, limit)
+    }
+
+    /// Selects candidate `index` and commits it to `text`.
+    pub fn commit_candidate(&mut self, index: usize, text: &mut String, limit: usize) -> bool {
+        if index >= self.choices.len() {
+            return false;
+        }
+        self.selected = index;
         self.accept(text, limit)
     }
 
@@ -422,10 +508,10 @@ fn japanese(raw: &str, data: &'static [u8], choices: &mut Vec<Candidate>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const TEST_DICTIONARIES: Dictionaries =
+    pub(crate) const TEST_DICTIONARIES: Dictionaries =
         Dictionaries::new(include_bytes!("../assets/ime/zh.bin"), include_bytes!("../assets/ime/ja.bin"));
 
     fn draft(mode: Mode, spelling: &str) -> Ime {
@@ -565,5 +651,37 @@ mod tests {
         assert_eq!(text, "雪你好");
         assert!(!ime.input(&mut text, 3, 'm'));
         assert!(!ime.too_long());
+    }
+
+    #[test]
+    fn available_modes_set_mode_and_commit_candidate_follow_loaded_dictionaries() {
+        let mut empty = Ime::new(Dictionaries::empty());
+        assert!(!empty.has_languages());
+        assert_eq!(empty.available_modes(), [Mode::Latin]);
+        assert!(!empty.control(ImeAction::CycleLanguage));
+        assert!(!empty.set_mode(Mode::Pinyin));
+        assert_eq!(empty.mode(), Mode::Latin);
+
+        let mut zh_only = Ime::new(Dictionaries::new(TEST_DICTIONARIES.pinyin, &[]));
+        assert!(zh_only.has_languages());
+        assert_eq!(zh_only.available_modes(), [Mode::Latin, Mode::Pinyin]);
+        assert!(!zh_only.set_mode(Mode::Romaji));
+        assert!(zh_only.control(ImeAction::CycleLanguage));
+        assert_eq!(zh_only.mode(), Mode::Pinyin);
+        assert!(zh_only.control(ImeAction::CycleLanguage));
+        assert_eq!(zh_only.mode(), Mode::Latin);
+
+        let mut ime = Ime::new(TEST_DICTIONARIES);
+        assert_eq!(ime.available_modes(), [Mode::Latin, Mode::Pinyin, Mode::Romaji]);
+        assert!(ime.set_mode(Mode::Romaji));
+        assert!(!ime.set_mode(Mode::Romaji));
+        let mut text = String::new();
+        for c in "nihongo".chars() {
+            assert!(ime.input(&mut text, 32, c));
+        }
+        assert!(ime.commit_candidate(2, &mut text, 32));
+        assert_eq!(text, "日本語");
+        assert!(!ime.composing());
+        assert!(!ime.commit_candidate(0, &mut text, 32));
     }
 }
