@@ -378,7 +378,10 @@ impl Repeater {
                 Some(&(_, t, mut next)) => {
                     let t = t + dt;
                     if h.repeats() && t >= next {
-                        next += REPEAT_EVERY;
+                        // Schedule the next repeat a full interval after `t` so
+                        // frame hitches (`dt > REPEAT_EVERY`) never build up
+                        // catch-up debt that bursts steps once 60 FPS resumes.
+                        next = t + REPEAT_EVERY;
                         out.push(h.action());
                     }
                     next_held.push((h, t, next));
@@ -770,6 +773,29 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         r.step(&[], &[Held::Move(Dir::Right)], 0.2, &mut out);
         assert_eq!(out, [Action::Move(Dir::Right)], "repeats after the delay");
+    }
+
+    #[test]
+    fn frame_stutter_does_not_burst_back_to_back_repeats_on_recovery() {
+        let mut r = Repeater::default();
+        let mut out = Vec::new();
+        r.step(&[], &[Held::Move(Dir::Right)], 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Right)]);
+
+        for _ in 0..6 {
+            out.clear();
+            r.step(&[], &[Held::Move(Dir::Right)], 0.1, &mut out);
+        }
+
+        // Immediately after stalled frames recover to 60 FPS, wait a full REPEAT_EVERY.
+        for _ in 0..4 {
+            out.clear();
+            r.step(&[], &[Held::Move(Dir::Right)], 0.016, &mut out);
+            assert!(out.is_empty(), "unexpected burst repeat after stutter: {out:?}");
+        }
+        out.clear();
+        r.step(&[], &[Held::Move(Dir::Right)], 0.016, &mut out);
+        assert_eq!(out, [Action::Move(Dir::Right)]);
     }
 
     #[test]
