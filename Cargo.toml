@@ -1,6 +1,6 @@
 [package]
 name = "rayui"
-version = "0.10.0"
+version = "0.10.1"
 description = "Gizlet-style declarative UI for Rust and raylib: gamepad-first, pointer-ready, one layout for every screen"
 edition = "2021"
 license = "MIT"
@@ -22,7 +22,7 @@ ime-bundled = []
 
 [dependencies]
 raylib-sys = "6.0"
-gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.1.0", features = ["raylib"] }
+gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.2.0", features = ["raylib"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
