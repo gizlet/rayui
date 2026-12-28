@@ -572,6 +572,7 @@ pub struct Painter {
     shapes: std::cell::RefCell<Option<ShapeAtlas>>,
     ui_shader: std::cell::RefCell<Option<sdf::UiShader>>,
     ui_shader_depth: std::cell::Cell<u32>,
+    ui_shader_bound: std::cell::Cell<bool>,
     foil: std::cell::RefCell<Option<FoilShader>>,
     /// The page under frosted glass, from [`Painter::begin_backdrop`].
     backdrop: Option<backdrop::Backdrop>,
@@ -633,6 +634,7 @@ impl Painter {
             shapes: std::cell::RefCell::new(shapes),
             ui_shader: std::cell::RefCell::new(None),
             ui_shader_depth: std::cell::Cell::new(0),
+            ui_shader_bound: std::cell::Cell::new(false),
             foil: std::cell::RefCell::new(None),
             backdrop: None,
         };
@@ -662,9 +664,10 @@ impl Painter {
     /// prefer [`Painter::draw_pass`].
     pub fn begin_pass(&self) {
         let depth = self.ui_shader_depth.get();
-        if depth == 0 {
+        if depth == 0 && !self.ui_shader_bound.get() {
             if let Some(shader) = self.ensure_ui_shader() {
                 unsafe { ffi::BeginShaderMode(shader) };
+                self.ui_shader_bound.set(true);
             }
         }
         self.ui_shader_depth.set(depth + 1);
@@ -678,7 +681,7 @@ impl Painter {
         }
         let next = depth - 1;
         self.ui_shader_depth.set(next);
-        if next == 0 && self.ui_shader.borrow().as_ref().is_some_and(sdf::UiShader::ready) {
+        if next == 0 && self.ui_shader_bound.replace(false) {
             unsafe { ffi::EndShaderMode() };
         }
     }
@@ -692,22 +695,44 @@ impl Painter {
         out
     }
 
+    /// Temporarily leaves any active [`Painter::begin_pass`] UI shader so
+    /// `draw` can bind its own raylib shader (`BeginShaderMode`/`EndShaderMode`)
+    /// or emit raw vertices without clobbering the batched UI pass.
+    ///
+    /// Any [`Painter`] drawing made inside `draw` still binds the UI shader as
+    /// needed, and the outer pass is restored automatically when `draw` returns.
+    pub fn without_pass<R>(&self, draw: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a Painter, SuspendedPass);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.resume_pass(self.1);
+            }
+        }
+        let _guard = Guard(self, self.suspend_pass());
+        draw()
+    }
+
     /// Temporarily leaves the active UI shader before binding another shader
     /// or invoking arbitrary external rendering; pair with [`Self::resume_pass`].
-    pub(crate) fn suspend_pass(&self) -> bool {
-        if self.ui_shader_depth.get() > 0 && self.ui_shader.borrow().as_ref().is_some_and(sdf::UiShader::ready) {
+    pub(crate) fn suspend_pass(&self) -> SuspendedPass {
+        let depth = self.ui_shader_depth.replace(0);
+        if self.ui_shader_bound.replace(false) {
             unsafe { ffi::EndShaderMode() };
-            true
-        } else {
-            false
         }
+        SuspendedPass { depth }
     }
 
     /// Restores the UI shader after [`Self::suspend_pass`].
-    pub(crate) fn resume_pass(&self, suspended: bool) {
-        if suspended {
+    pub(crate) fn resume_pass(&self, suspended: SuspendedPass) {
+        if suspended.depth == 0 {
+            return;
+        }
+        let prev = self.ui_shader_depth.get();
+        self.ui_shader_depth.set(prev + suspended.depth);
+        if !self.ui_shader_bound.get() {
             if let Some(shader) = self.ensure_ui_shader() {
                 unsafe { ffi::BeginShaderMode(shader) };
+                self.ui_shader_bound.set(true);
             }
         }
     }
@@ -720,7 +745,7 @@ impl Painter {
             return false;
         };
         let tex_id = self.atlas_tex_id();
-        if self.ui_shader_depth.get() > 0 {
+        if self.ui_shader_bound.get() {
             f(tex_id);
         } else {
             unsafe { ffi::BeginShaderMode(shader) };
@@ -1994,7 +2019,7 @@ impl Painter {
     /// adds up, so on a clear target the picture's alpha comes out
     /// premultiplied.
     fn begin_target(&mut self, rt: ffi::RenderTexture2D, clear: Color, origin: (f32, f32), px: f32) -> Saved {
-        let suspended = self.suspend_pass();
+        let suspended_pass = self.suspend_pass();
         let saved = Saved {
             scale: self.scale,
             dpi: self.dpi,
@@ -2002,8 +2027,7 @@ impl Painter {
             origin: self.origin,
             clips: std::mem::take(&mut self.clips),
             opacity: self.opacity,
-            ui_shader_depth: self.ui_shader_depth.replace(0),
-            suspended_pass: suspended,
+            suspended_pass,
         };
         unsafe {
             // A scissor set for the screen would cut the picture too.
@@ -2035,7 +2059,7 @@ impl Painter {
             ffi::EndBlendMode();
             ffi::EndTextureMode();
         }
-        let (ui_shader_depth, suspended_pass);
+        let suspended_pass;
         Saved {
             scale: self.scale,
             dpi: self.dpi,
@@ -2043,10 +2067,8 @@ impl Painter {
             origin: self.origin,
             clips: self.clips,
             opacity: self.opacity,
-            ui_shader_depth,
             suspended_pass,
         } = saved;
-        self.ui_shader_depth.set(ui_shader_depth);
         self.resume_pass(suspended_pass);
         self.apply_clip();
     }
@@ -2199,9 +2221,8 @@ impl Painter {
             return;
         }
         let params: [f32; 4] = [sweep, foil_strength.clamp(0.0, 0.6), 0.0, 0.24];
-        let suspended = self.suspend_pass();
-        let drew = self
-            .with_foil(|foil| unsafe {
+        let drew = self.without_pass(|| {
+            self.with_foil(|foil| unsafe {
                 ffi::BeginShaderMode(foil.shader);
                 ffi::SetShaderValue(
                     foil.shader,
@@ -2212,8 +2233,8 @@ impl Painter {
                 self.turned_quads(tex, cx, cy, w, h, degrees, opacity, distance);
                 ffi::EndShaderMode();
             })
-            .is_some();
-        self.resume_pass(suspended);
+            .is_some()
+        });
         if !drew {
             self.turned_quads(tex, cx, cy, w, h, degrees, opacity, distance);
         }
@@ -2307,6 +2328,12 @@ impl Painter {
     }
 }
 
+/// Saved UI pass depth while the batched SDF shader is temporarily suspended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SuspendedPass {
+    depth: u32,
+}
+
 /// What drawing into an off-screen picture changes, to put back afterwards.
 struct Saved {
     scale: f32,
@@ -2315,8 +2342,7 @@ struct Saved {
     origin: (f32, f32),
     clips: Vec<crate::geom::Rect>,
     opacity: f32,
-    ui_shader_depth: u32,
-    suspended_pass: bool,
+    suspended_pass: SuspendedPass,
 }
 
 /// A depth-less Color-only off-screen picture, let go via cross-page LRU.
@@ -2539,17 +2565,48 @@ mod tests {
         let mut p =
             Painter::new(crate::platform::fonts::Fonts::new(std::iter::empty()), crate::theme::Theme::default());
         assert_eq!(p.ui_shader_depth.get(), 0);
+        assert!(!p.ui_shader_bound.get());
         p.draw_pass(|p| {
             assert_eq!(p.ui_shader_depth.get(), 1);
-            let suspended = p.suspend_pass();
-            assert!(!suspended);
-            p.resume_pass(suspended);
             p.begin_pass();
             assert_eq!(p.ui_shader_depth.get(), 2);
+
+            // Suspending zeroes both depth and bound state so nested custom
+            // callbacks and Painter calls see an unbound shader.
+            let suspended = p.suspend_pass();
+            assert_eq!(suspended, SuspendedPass { depth: 2 });
+            assert_eq!(p.ui_shader_depth.get(), 0);
+            assert!(!p.ui_shader_bound.get());
+            p.draw_pass(|p| {
+                assert_eq!(p.ui_shader_depth.get(), 1);
+            });
+            assert_eq!(p.ui_shader_depth.get(), 0);
+            p.resume_pass(suspended);
+            assert_eq!(p.ui_shader_depth.get(), 2);
+
+            // `without_pass` suspends cleanly and restores even across panics.
+            p.without_pass(|| {
+                assert_eq!(p.ui_shader_depth.get(), 0);
+                p.begin_pass();
+                assert_eq!(p.ui_shader_depth.get(), 1);
+                p.end_pass();
+                assert_eq!(p.ui_shader_depth.get(), 0);
+            });
+            assert_eq!(p.ui_shader_depth.get(), 2);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.without_pass(|| {
+                    assert_eq!(p.ui_shader_depth.get(), 0);
+                    panic!("simulated custom draw panic");
+                });
+            }));
+            assert!(res.is_err());
+            assert_eq!(p.ui_shader_depth.get(), 2);
+
             p.end_pass();
             assert_eq!(p.ui_shader_depth.get(), 1);
         });
         assert_eq!(p.ui_shader_depth.get(), 0);
+        assert!(!p.ui_shader_bound.get());
         // Extra end_pass is a safe no-op.
         p.end_pass();
         assert_eq!(p.ui_shader_depth.get(), 0);

@@ -11,7 +11,7 @@
 //! sharp, blurred or darkened, in one opaque pass, and [`Painter::frosted`]
 //! shows the blurred page under a rectangle, tinted, in one more.
 
-use super::{Painter, Saved, Target};
+use super::{Painter, Saved, SuspendedPass, Target};
 use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
 use std::ffi::{CStr, CString};
 
@@ -385,7 +385,7 @@ impl Painter {
         let strength = unit(veil.a);
         let (sw, sh) = unsafe { (ffi::GetScreenWidth() as f32, ffi::GetScreenHeight() as f32) };
         let show = b.shaders.as_ref().map(|s| &s.show).filter(|_| blur > 0.001 || strength > 0.001);
-        let suspended = if show.is_some() { self.suspend_pass() } else { false };
+        let suspended = if show.is_some() { self.suspend_pass() } else { SuspendedPass::default() };
         unsafe {
             ffi::rlDrawRenderBatchActive();
             ffi::rlDisableColorBlend();
@@ -439,8 +439,7 @@ impl Painter {
         // fade smoothly via the SDF instead of being hard-clipped by the quad.
         let pad = if opaque { 0.0 } else { 1.0 / k };
         let (qx0, qy0, qx1, qy1) = (x0 - pad, y0 - pad, x1 + pad, y1 + pad);
-        let suspended = self.suspend_pass();
-        unsafe {
+        self.without_pass(|| unsafe {
             if opaque {
                 ffi::rlDrawRenderBatchActive();
                 ffi::rlDisableColorBlend();
@@ -465,8 +464,7 @@ impl Painter {
                 ffi::rlDrawRenderBatchActive();
                 ffi::rlEnableColorBlend();
             }
-        }
-        self.resume_pass(suspended);
+        });
     }
 }
 

@@ -531,37 +531,39 @@ impl Keyboard {
 /// Text field showing committed text followed by the underlined active reading.
 fn composing_field<M>(committed: String, reading: String, consumed: usize) -> Element<M> {
     custom(move |p, r, _| {
-        let c = p.colors();
-        let radius = p.theme.shape.medium;
-        p.rect(r.x, r.y, r.w, r.h, radius, c.surface_variant);
-        let st = p.theme.text(Type::Body);
-        let pad = p.theme.density.padding;
-        let max_tw = (r.w - pad * 2.0 - 6.0).max(0.0);
-        let split = consumed.min(reading.len());
-        let (head, tail) =
-            if reading.is_char_boundary(split) { reading.split_at(split) } else { (reading.as_str(), "") };
-        let head_w = p.measure(head, st.size, Weight::Bold);
-        let tail_w = p.measure(tail, st.size, Weight::Bold);
-        let committed_w = p.measure(&committed, st.size, st.weight);
-        let scroll_x = (committed_w + head_w + tail_w - max_tw).max(0.0);
-        p.push_clip(Rect::new(r.x + pad, r.y, (r.w - pad * 2.0).max(0.0), r.h));
-        let mut x = r.x + pad - scroll_x;
-        if !committed.is_empty() {
-            x += p.text_mid(&committed, x, r.cy(), st.size, st.weight, c.on_surface);
-        }
-        let underline_y = r.cy() + st.size * 0.56;
-        if !head.is_empty() {
-            let w = p.text_mid(head, x, r.cy(), st.size, Weight::Bold, c.primary);
-            p.rect(x, underline_y, w, 2.5, 1.25, c.primary);
-            x += w;
-        }
-        if !tail.is_empty() {
-            let w = p.text_mid(tail, x, r.cy(), st.size, Weight::Bold, c.on_surface_variant);
-            p.rect(x, underline_y, w, 2.0, 1.0, alpha(c.primary, 0.35));
-            x += w;
-        }
-        p.rect(x + 2.0, r.cy() - st.size * 0.6, 2.5, st.size * 1.2, 1.0, c.primary);
-        p.pop_clip();
+        p.draw_pass(|p| {
+            let c = p.colors();
+            let radius = p.theme.shape.medium;
+            p.rect(r.x, r.y, r.w, r.h, radius, c.surface_variant);
+            let st = p.theme.text(Type::Body);
+            let pad = p.theme.density.padding;
+            let max_tw = (r.w - pad * 2.0 - 6.0).max(0.0);
+            let split = consumed.min(reading.len());
+            let (head, tail) =
+                if reading.is_char_boundary(split) { reading.split_at(split) } else { (reading.as_str(), "") };
+            let head_w = p.measure(head, st.size, Weight::Bold);
+            let tail_w = p.measure(tail, st.size, Weight::Bold);
+            let committed_w = p.measure(&committed, st.size, st.weight);
+            let scroll_x = (committed_w + head_w + tail_w - max_tw).max(0.0);
+            p.push_clip(Rect::new(r.x + pad, r.y, (r.w - pad * 2.0).max(0.0), r.h));
+            let mut x = r.x + pad - scroll_x;
+            if !committed.is_empty() {
+                x += p.text_mid(&committed, x, r.cy(), st.size, st.weight, c.on_surface);
+            }
+            let underline_y = r.cy() + st.size * 0.56;
+            if !head.is_empty() {
+                let w = p.text_mid(head, x, r.cy(), st.size, Weight::Bold, c.primary);
+                p.rect(x, underline_y, w, 2.5, 1.25, c.primary);
+                x += w;
+            }
+            if !tail.is_empty() {
+                let w = p.text_mid(tail, x, r.cy(), st.size, Weight::Bold, c.on_surface_variant);
+                p.rect(x, underline_y, w, 2.0, 1.0, alpha(c.primary, 0.35));
+                x += w;
+            }
+            p.rect(x + 2.0, r.cy() - st.size * 0.6, 2.5, st.size * 1.2, 1.0, c.primary);
+            p.pop_clip();
+        });
     })
     .fill_width()
 }
@@ -570,41 +572,43 @@ fn composing_field<M>(committed: String, reading: String, consumed: usize) -> El
 /// Only buttons invariant under A/B swap are listed here.
 fn ime_hint_row<M>(composing: bool, has_pages: bool, s: Strings) -> Element<M> {
     custom(move |p, r, _| {
-        let c = p.colors();
-        let mut items: Vec<(&'static str, &'static str)> = Vec::with_capacity(5);
-        if composing {
-            items.push(("L R", s.ime_choose()));
-            if has_pages {
-                items.push(("L2 R2", s.ime_pages()));
-            }
-            items.push(("X", s.cancel));
-            items.push(("Y", s.ime_commit()));
-            items.push(("SELECT", s.ime_switch()));
-        } else {
-            items.push(("SELECT", s.ime_switch()));
-            items.push(("Y", s.space));
-            items.push(("START", s.done));
-        }
-        let (size, glyph_h) = (18.0, 20.0);
-        let radius = glyph_h * 0.5;
-        let cy = r.cy();
-        let mut x = r.right();
-        for &(glyph, label) in items.iter().rev() {
-            let lw = p.measure(label, size, Weight::Regular);
-            let gw = if glyph.chars().count() == 1 { glyph_h } else { icons::pill_width(p, glyph, glyph_h) };
-            if x - lw - 6.0 - gw < r.x {
-                break;
-            }
-            x -= lw;
-            p.text_mid(label, x, cy, size, Weight::Regular, c.on_surface_variant);
-            x -= 6.0;
-            if glyph.chars().count() == 1 {
-                icons::button_glyph(p, glyph, x - radius, cy, radius, c.on_surface_variant, c.surface);
+        p.draw_pass(|p| {
+            let c = p.colors();
+            let mut items: Vec<(&'static str, &'static str)> = Vec::with_capacity(5);
+            if composing {
+                items.push(("L R", s.ime_choose()));
+                if has_pages {
+                    items.push(("L2 R2", s.ime_pages()));
+                }
+                items.push(("X", s.cancel));
+                items.push(("Y", s.ime_commit()));
+                items.push(("SELECT", s.ime_switch()));
             } else {
-                icons::pill_glyph(p, glyph, x - gw * 0.5, cy, glyph_h, c.on_surface_variant, c.surface);
+                items.push(("SELECT", s.ime_switch()));
+                items.push(("Y", s.space));
+                items.push(("START", s.done));
             }
-            x -= gw + 18.0;
-        }
+            let (size, glyph_h) = (18.0, 20.0);
+            let radius = glyph_h * 0.5;
+            let cy = r.cy();
+            let mut x = r.right();
+            for &(glyph, label) in items.iter().rev() {
+                let lw = p.measure(label, size, Weight::Regular);
+                let gw = if glyph.chars().count() == 1 { glyph_h } else { icons::pill_width(p, glyph, glyph_h) };
+                if x - lw - 6.0 - gw < r.x {
+                    break;
+                }
+                x -= lw;
+                p.text_mid(label, x, cy, size, Weight::Regular, c.on_surface_variant);
+                x -= 6.0;
+                if glyph.chars().count() == 1 {
+                    icons::button_glyph(p, glyph, x - radius, cy, radius, c.on_surface_variant, c.surface);
+                } else {
+                    icons::pill_glyph(p, glyph, x - gw * 0.5, cy, glyph_h, c.on_surface_variant, c.surface);
+                }
+                x -= gw + 18.0;
+            }
+        });
     })
     .height(Size::Fixed(HINT_ROW))
     .fill_width()
