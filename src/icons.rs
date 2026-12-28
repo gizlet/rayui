@@ -13,7 +13,7 @@ pub fn wifi(p: &Painter, cx: f32, cy: f32, s: f32, bars: u8, on: Color, off: Col
     let t = s * 0.11;
     for i in 0..3u8 {
         let r = s * (0.30 + 0.22 * i as f32);
-        p.ring(cx, base, r - t, r, 225.0, 315.0, if bars > i + 1 { on } else { off });
+        p.arc_rounded(cx, base, r - t, r, 225.0, 315.0, if bars > i + 1 { on } else { off });
     }
     p.circle(cx, base - s * 0.04, s * 0.085, if bars > 0 { on } else { off });
 }
@@ -87,7 +87,7 @@ pub fn gear(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
 pub fn power(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     let t = s * 0.1;
     let r = s * 0.34;
-    p.ring(cx, cy + s * 0.03, r - t, r, -60.0, 240.0, c);
+    p.arc_rounded(cx, cy + s * 0.03, r - t, r, -60.0, 240.0, c);
     p.line(cx, cy - s * 0.4, cx, cy - s * 0.04, t, c);
 }
 
@@ -189,7 +189,7 @@ pub fn shift(p: &Painter, cx: f32, cy: f32, s: f32, filled: bool, c: Color) {
 pub fn spinner(p: &Painter, cx: f32, cy: f32, r: f32, t: f32, c: Color) {
     let start = (p.time * 300.0 % 360.0) as f32;
     let sweep = 110.0 + 70.0 * (p.time * 2.2).sin() as f32;
-    p.ring(cx, cy, r - t, r, start, start + sweep, c);
+    p.arc_rounded(cx, cy, r - t, r, start, start + sweep, c);
 }
 
 pub fn sun(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
@@ -204,15 +204,16 @@ pub fn speaker(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.rect(cx - s * 0.38, cy - s * 0.12, s * 0.18, s * 0.24, s * 0.03, c);
     p.triangle((cx - s * 0.22, cy - s * 0.12), (cx - s * 0.22, cy + s * 0.12), (cx + s * 0.02, cy + s * 0.32), c);
     p.triangle((cx - s * 0.22, cy - s * 0.12), (cx + s * 0.02, cy + s * 0.32), (cx + s * 0.02, cy - s * 0.32), c);
-    p.ring(cx + s * 0.04, cy, s * 0.16, s * 0.22, -50.0, 50.0, c);
-    p.ring(cx + s * 0.04, cy, s * 0.3, s * 0.36, -50.0, 50.0, c);
+    p.arc_rounded(cx + s * 0.04, cy, s * 0.16, s * 0.22, -50.0, 50.0, c);
+    p.arc_rounded(cx + s * 0.04, cy, s * 0.3, s * 0.36, -50.0, 50.0, c);
 }
 
 pub fn globe(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     let r = s * 0.4;
     let t = s * 0.08;
     p.ring(cx, cy, r - t, r, 0.0, 360.0, c);
-    p.line(cx - r, cy, cx + r, cy, t, c);
+    let span = (r - t * 0.5).max(0.0);
+    p.line(cx - span, cy, cx + span, cy, t, c);
     p.ring(cx, cy, r * 0.42 - t, r * 0.42, 0.0, 360.0, c);
 }
 

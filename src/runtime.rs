@@ -1431,6 +1431,7 @@ impl Runtime {
         swap_ab: bool,
         now: f64,
     ) {
+        p.begin_pass();
         let screen = layout.nodes.first().map_or(Rect::ZERO, |n| n.rect);
         let base_origin = p.origin;
         let screen_clip = screen.offset(base_origin.0, base_origin.1);
@@ -1630,6 +1631,7 @@ impl Runtime {
         }
         flush_key_faces(p, &mut active_clip, &mut key_faces);
         set_clip(p, &mut active_clip, None);
+        p.end_pass();
         p.opacity = 1.0;
         p.origin = (0.0, 0.0);
     }

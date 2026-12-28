@@ -11,7 +11,7 @@
 //! sharp, blurred or darkened, in one opaque pass, and [`Painter::frosted`]
 //! shows the blurred page under a rectangle, tinted, in one more.
 
-use super::{Painter, Saved, Target};
+use super::{Painter, Saved, SuspendedPass, Target};
 use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
 use std::ffi::{CStr, CString};
 
@@ -325,11 +325,13 @@ impl Painter {
         let Some((saved, sig)) = self.backdrop.as_mut().and_then(|b| b.painting.take()) else { return };
         self.end_target(saved);
         let logical = (self.w, self.h);
+        let suspended = self.suspend_pass();
         if let Some(b) = &mut self.backdrop {
             b.sig = sig;
             b.ready = true;
             b.blur(logical);
         }
+        self.resume_pass(suspended);
     }
 
     /// Whether a completed backdrop image matching the current render size is
@@ -383,6 +385,7 @@ impl Painter {
         let strength = unit(veil.a);
         let (sw, sh) = unsafe { (ffi::GetScreenWidth() as f32, ffi::GetScreenHeight() as f32) };
         let show = b.shaders.as_ref().map(|s| &s.show).filter(|_| blur > 0.001 || strength > 0.001);
+        let suspended = if show.is_some() { self.suspend_pass() } else { SuspendedPass::default() };
         unsafe {
             ffi::rlDrawRenderBatchActive();
             ffi::rlDisableColorBlend();
@@ -403,6 +406,7 @@ impl Painter {
                 ffi::DrawRectangleRec(Rectangle { x: 0.0, y: 0.0, width: sw, height: sh }, veil);
             }
         }
+        self.resume_pass(suspended);
     }
 
     /// The page from [`Painter::paint_backdrop`], blurred, under the
@@ -431,7 +435,11 @@ impl Painter {
         let (x1, y1) = (x0 + w * s, y0 + h * s);
         let unit = |v: u8| v as f32 / 255.0;
         let opaque = radius <= 0.0 && a >= 0.999;
-        unsafe {
+        // Expand non-opaque frosted quads by 1 physical pixel so fractional edges
+        // fade smoothly via the SDF instead of being hard-clipped by the quad.
+        let pad = if opaque { 0.0 } else { 1.0 / k };
+        let (qx0, qy0, qx1, qy1) = (x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+        self.without_pass(|| unsafe {
             if opaque {
                 ffi::rlDrawRenderBatchActive();
                 ffi::rlDisableColorBlend();
@@ -445,7 +453,7 @@ impl Painter {
             ffi::rlBegin(ffi::RL_QUADS as i32);
             ffi::rlColor4ub(255, 255, 255, (a * 255.0).round() as u8);
             // The blurred page covers the screen, upside down like any render target.
-            for (px, py) in [(x0, y0), (x0, y1), (x1, y1), (x1, y0)] {
+            for (px, py) in [(qx0, qy0), (qx0, qy1), (qx1, qy1), (qx1, qy0)] {
                 ffi::rlTexCoord2f(px / sw, 1.0 - py / sh);
                 ffi::rlVertex2f(px, py);
             }
@@ -456,7 +464,7 @@ impl Painter {
                 ffi::rlDrawRenderBatchActive();
                 ffi::rlEnableColorBlend();
             }
-        }
+        });
     }
 }
 
