@@ -722,5 +722,5 @@ fn scrolling(content: Element<Msg>, max: f32) -> Element<Msg> {
         .fill_width()
         .scroll()
         .fill()
-        .padding(Insets::xy(14.0, 10.0))
+        .padding(Insets::xy(14.0, 14.0))
 }

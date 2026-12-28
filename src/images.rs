@@ -348,7 +348,10 @@ impl Images {
                     };
                     let tex = unsafe { ffi::LoadTextureFromImage(img) };
                     if tex.id != 0 {
-                        unsafe { ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32) };
+                        unsafe {
+                            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                            ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
+                        }
                         self.ready.insert(key, (tex, now));
                         uploaded = true;
                     }

@@ -31,7 +31,7 @@ static SPACE_GROTESK_BOLD: &[u8] = include_bytes!("../../fonts/SpaceGrotesk-Bold
 static DROID_FALLBACK: &[u8] = include_bytes!("../../fonts/DroidSansFallbackFull.ttf");
 
 /// Fixed physical pixel heights used for font atlases.
-pub const FONT_BUCKETS: [u32; 4] = [20, 28, 38, 52];
+pub const FONT_BUCKETS: [u32; 5] = [20, 28, 38, 52, 72];
 
 /// Codepoints from here on are drawn with the CJK face when using bundled fonts.
 #[cfg(not(feature = "gizlet-os"))]
@@ -56,7 +56,7 @@ const CACHE_MAGIC: &[u8; 4] = b"GZF1";
 #[cfg(not(target_os = "emscripten"))]
 const CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Snaps a physical pixel size upward to one of [`FONT_BUCKETS`] (capped at 52).
+/// Snaps a physical pixel size upward to one of [`FONT_BUCKETS`] (capped at 72).
 pub fn bucket_px(px: u32) -> u32 {
     for &b in &FONT_BUCKETS {
         if px <= b {
@@ -1937,7 +1937,9 @@ mod tests {
         assert_eq!(bucket_px(38), 38);
         assert_eq!(bucket_px(39), 52);
         assert_eq!(bucket_px(52), 52);
-        assert_eq!(bucket_px(120), 52);
+        assert_eq!(bucket_px(53), 72);
+        assert_eq!(bucket_px(72), 72);
+        assert_eq!(bucket_px(120), 72);
     }
 
     #[test]

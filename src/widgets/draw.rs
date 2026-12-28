@@ -127,10 +127,23 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::Progress { value, role } => {
             let h = r.h.min(14.0);
-            p.rect(r.x, r.cy() - h / 2.0, r.w, h, h / 2.0, alpha(c.outline, 0.9));
+            let y = r.cy() - h / 2.0;
+            let fill_c = c.role(*role);
             if *value > 0.0 && r.w > 0.0 {
                 let fill_w = (r.w * value).max(h).min(r.w);
-                p.rect(r.x, r.cy() - h / 2.0, fill_w, h, h / 2.0, c.role(*role));
+                if fill_c.a == 255 && fill_w >= h {
+                    // Start the inactive track inside the opaque fill so its grey
+                    // edge never bleeds around the bright left semicircle.
+                    let tx = r.x + fill_w - h;
+                    if r.x + r.w > tx + 0.5 {
+                        p.rect(tx, y, r.x + r.w - tx, h, h / 2.0, alpha(c.outline, 0.9));
+                    }
+                } else {
+                    p.rect(r.x, y, r.w, h, h / 2.0, alpha(c.outline, 0.9));
+                }
+                p.rect(r.x, y, fill_w, h, h / 2.0, fill_c);
+            } else {
+                p.rect(r.x, y, r.w, h, h / 2.0, alpha(c.outline, 0.9));
             }
         }
         Widget::Spinner => icons::spinner(p, r.cx(), r.cy(), r.w.min(r.h) * 0.4, 4.0, c.primary),
@@ -139,10 +152,13 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::Image { src, fit, radius, .. } => {
             let radius = radius.unwrap_or(p.theme.shape.medium);
-            p.rect(r.x, r.y, r.w, r.h, radius, disabled(p, c.surface_variant, s));
             let px = p.scale * p.dpi;
             let key = Key::new(src, r.w, r.h, px, radius, ALL_CORNERS, *fit);
-            if let Some(tex) = p.images.get(&key) {
+            let tex = p.images.get(&key);
+            if tex.is_none() || *fit == Fit::Contain || s.disabled {
+                p.rect(r.x, r.y, r.w, r.h, radius, disabled(p, c.surface_variant, s));
+            }
+            if let Some(tex) = tex {
                 p.texture(tex, r.x, r.y, r.w, r.h, disabled(p, rgb(0xffffff), s));
             }
         }
@@ -204,7 +220,11 @@ pub(crate) fn draw(p: &mut Painter, w: &Widget, r: Rect, cx: &DrawCx) {
         }
         Widget::StatusBar => status_bar(p, r, cx.status),
         Widget::HintBar => hint_bar(p, r, cx),
-        Widget::Custom(f) => f(p, r, s),
+        Widget::Custom(f) => {
+            let suspended = p.suspend_pass();
+            f(p, r, s);
+            p.resume_pass(suspended);
+        }
     }
 }
 
@@ -365,9 +385,18 @@ fn switch(p: &Painter, x: f32, cy: f32, t: f32, s: &States) {
 fn slider(p: &mut Painter, x: f32, cy: f32, w: f32, v: f32, s: &States) {
     let w = w.max(0.0);
     let c = p.colors();
-    p.rect(x, cy - 4.0, w, 8.0, 4.0, alpha(c.outline, 0.9));
-    p.rect(x, cy - 4.0, w * v, 8.0, 4.0, disabled(p, c.primary, s));
-    let kx = x + w * v;
+    let fill_w = w * v;
+    let fill_c = disabled(p, c.primary, s);
+    if fill_c.a == 255 && fill_w >= 8.0 {
+        let tx = x + fill_w - 8.0;
+        if x + w > tx + 0.5 {
+            p.rect(tx, cy - 4.0, x + w - tx, 8.0, 4.0, alpha(c.outline, 0.9));
+        }
+    } else {
+        p.rect(x, cy - 4.0, w, 8.0, 4.0, alpha(c.outline, 0.9));
+    }
+    p.rect(x, cy - 4.0, fill_w, 8.0, 4.0, fill_c);
+    let kx = x + fill_w;
     if s.focused || s.pressed {
         p.circle(kx, cy, 22.0, alpha(p.focus_color(), 0.2));
     }
@@ -537,19 +566,29 @@ fn tile(
     }
     let fill = if s.hovered || s.focused { c.surface_variant } else { c.surface };
     p.shadow_under_opaque(r.x, r.y, r.w, r.h, radius, if s.focused { 12.0 } else { 6.0 }, 0.7, fill.a == 255);
-    p.rect(r.x, r.y, r.w, r.h, radius, fill);
     let art_h = super::tile_art_height(&p.theme, r.h, subtitle.is_some());
+    let art_color = disabled(p, color, s);
+    let opaque_art = art_h > radius + 1.0 && !s.disabled && (cover.is_some() || art_color.a == 255);
+    if opaque_art {
+        // Draw the bottom info strip (tucked 1 lu under the art edge) so the
+        // grey card body never bleeds around the top rounded corners. When a
+        // cover texture is shown, keep a 1 lu inset backing behind it in case
+        // the cover PNG itself has transparent areas.
+        let overlap = 1.0f32.min((art_h - radius).max(0.0));
+        p.rect_bottom_rounded(r.x, r.y + art_h - overlap, r.w, r.h - art_h + overlap, radius, fill);
+        if cover.is_some() && r.w > 2.0 && art_h > 2.0 {
+            p.rect_top_rounded(r.x + 1.0, r.y + 1.0, r.w - 2.0, art_h - 1.0, (radius - 1.0).max(0.0), fill);
+        }
+    } else {
+        p.rect(r.x, r.y, r.w, r.h, radius, fill);
+    }
     if let Some(tex) = cover {
         p.texture(tex, r.x, r.y, r.w, art_h, disabled(p, rgb(0xffffff), s));
     } else if art_h > 0.0 {
-        p.rect(r.x, r.y, r.w, art_h, radius.min(art_h * 0.5), disabled(p, color, s));
-        // Square off the art's lower corners where it meets the text, without crossing the top curve.
-        let sq = radius.min((art_h - radius).max(0.0));
-        if sq > 0.0 {
-            p.rect(r.x, r.y + art_h - sq, r.w, sq, 0.0, disabled(p, color, s));
-        }
+        p.rect_top_rounded(r.x, r.y, r.w, art_h, radius.min(art_h), art_color);
         let glow = alpha(rgb(0xffffff), 0.12);
-        p.circle_gradient(r.x + r.w * 0.8, r.y + art_h * 0.1, art_h * 0.8, glow, alpha(rgb(0xffffff), 0.0));
+        let gr = (art_h * 0.45).min(r.w * 0.3);
+        p.circle_gradient(r.x + r.w - gr - 4.0, r.y + gr + 4.0, gr, glow, alpha(rgb(0xffffff), 0.0));
         if let Some(i) = icon {
             let size = (art_h * 0.42).min(r.w * 0.24);
             i.draw(p, r.cx(), r.y + art_h / 2.0, size, alpha(rgb(0xffffff), 0.92), color);
