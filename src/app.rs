@@ -412,7 +412,9 @@ pub fn run<A: App>(app: A) {
     {
         // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
         // whenever scissor or texture switches flush a batch mid-frame.
-        let mut device_batch = KMS.then(|| Box::new(unsafe { ffi::rlLoadRenderBatch(24, 4096) }));
+        // Use `paint::load_render_batch` so the VAOs bind `vertexNormal` (loc 2),
+        // which `UiShader` relies on for analytical SDF parameters.
+        let mut device_batch = KMS.then(|| Box::new(unsafe { crate::paint::load_render_batch(24, 4096) }));
         if let Some(batch) = &mut device_batch {
             unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
         }

@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.11.1" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.11.2" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -175,7 +175,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 Apps that do not use the on-screen keyboard — or that supply their own generated tables — can disable the bundled dictionaries (~2.9 MiB) with `default-features = false`:
 
 ```toml
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.11.1", default-features = false }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.11.2", default-features = false }
 ```
 
 Self-drawn apps and custom layouts can also drive [`rayui::ime::Ime`](src/ime.rs) directly (with `Ime::bundled()` or custom [`Dictionaries`](src/ime.rs) built by [`build_ime.py`](build_ime.py)):

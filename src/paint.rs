@@ -129,6 +129,42 @@ pub fn prepare_shape_atlas_cpu() -> PreparedShapeAtlas {
     PreparedShapeAtlas { pixels: shape_atlas_pixels() }
 }
 
+/// Loads an `rlgl` render batch with the `vertexNormal` attribute bound on
+/// every VAO, matching raylib's own `rlglInit()` setup for the default batch.
+///
+/// Upstream raylib's `rlLoadRenderBatch()` binds each VAO's normal VBO using
+/// `RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL]`, which
+/// `rlglInit()` resets to `-1` on the default shader immediately after loading
+/// `RLGL.defaultBatch`. Calling `ffi::rlLoadRenderBatch()` directly while the
+/// default shader is active leaves attribute location `2` (`vertexNormal`)
+/// disabled and unbound in the new batch's VAOs, causing `Painter`'s analytical
+/// SDF shader (which carries per-shape parameters in `vertexNormal`) to read
+/// `(0, 0, 0)` and discard every fragment.
+///
+/// # Safety
+/// Must be called on the main graphics thread after `InitWindow()`, while
+/// raylib's default shader is active (outside `BeginShaderMode` /
+/// [`Painter::draw_pass`]). The caller owns the returned batch and must unload
+/// it with `ffi::rlUnloadRenderBatch()` before `CloseWindow()`.
+pub unsafe fn load_render_batch(num_buffers: i32, buffer_elements: i32) -> ffi::rlRenderBatch {
+    let locs = ffi::rlGetShaderLocsDefault();
+    let saved = if !locs.is_null() {
+        let slot = locs.add(ffi::rlShaderLocationIndex::RL_SHADER_LOC_VERTEX_NORMAL as usize);
+        let prev = *slot;
+        if prev < 0 {
+            *slot = ffi::RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL as i32;
+        }
+        Some((slot, prev))
+    } else {
+        None
+    };
+    let batch = ffi::rlLoadRenderBatch(num_buffers, buffer_elements);
+    if let Some((slot, prev)) = saved {
+        *slot = prev;
+    }
+    batch
+}
+
 impl ShapeAtlas {
     fn new() -> Self {
         if !unsafe { ffi::IsWindowReady() } {
