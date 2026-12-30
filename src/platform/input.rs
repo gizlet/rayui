@@ -827,4 +827,26 @@ mod tests {
         controls.set_led_zone(99, 10, 20, 30);
         controls.clear_leds();
     }
+
+    #[cfg(not(target_os = "emscripten"))]
+    #[test]
+    fn virtual_gamepad_feeds_pad_without_keyboard_crosstalk() {
+        let path = std::env::temp_dir().join(format!("gizlet-rayui-vpad-{}.bin", std::process::id()));
+        let mut writer = device::virtual_input::VirtualPadWriter::create(&path).unwrap();
+        let mut input = device::Input::with_virtual_input(InputConfig::default(), Some(path.clone()));
+        writer.publish(device::Button::A.bit() | device::Button::Down.bit(), 0, [(0.0, 0.0); 2], [0.0; 2], 0).unwrap();
+
+        let frame = input.read(0.0);
+        assert!(!frame.keyboard_is_gamepad);
+        assert_eq!(frame.controllers, [device::virtual_input::VIRTUAL_CONTROLLER_NAME]);
+        let pad = RawPad::of_mapped(&frame.pads);
+        let keys = RawPad::of_mapped(&frame.keys);
+        assert!(pad.down(Button::A) && pad.down(Button::Down));
+        assert_eq!(keys.buttons, [false; BUTTONS]);
+        let mut held = Vec::new();
+        held_of(&pad, STICK, &mut held);
+        assert_eq!(held, [Held::Move(Dir::Down), Held::Activate]);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

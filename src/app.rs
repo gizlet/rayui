@@ -310,21 +310,108 @@ struct Runner<A: App> {
     timing: FrameTiming,
 }
 
+#[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
+mod macos_bg {
+    use std::ffi::{c_char, c_void};
+
+    // NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+    const ACTIVITY_OPTIONS: u64 = 0x00FF_FFFF | 0xFF_0000_0000;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    pub(crate) struct ActivityGuard {
+        process_info: *mut c_void,
+        activity: *mut c_void,
+    }
+
+    impl ActivityGuard {
+        pub(crate) fn begin() -> Self {
+            unsafe {
+                let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let msg_str: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let msg_begin: unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+
+                let cls = objc_getClass(c"NSProcessInfo".as_ptr());
+                let process_info = msg0(cls, sel_registerName(c"processInfo".as_ptr()));
+                let str_cls = objc_getClass(c"NSString".as_ptr());
+                let reason = msg_str(
+                    str_cls,
+                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                    c"Gizlet background rendering".as_ptr(),
+                );
+                let activity = if !process_info.is_null() && !reason.is_null() {
+                    msg_begin(
+                        process_info,
+                        sel_registerName(c"beginActivityWithOptions:reason:".as_ptr()),
+                        ACTIVITY_OPTIONS,
+                        reason,
+                    )
+                } else {
+                    std::ptr::null_mut()
+                };
+                Self { process_info, activity }
+            }
+        }
+    }
+
+    impl Drop for ActivityGuard {
+        fn drop(&mut self) {
+            if self.process_info.is_null() || self.activity.is_null() {
+                return;
+            }
+            unsafe {
+                let msg_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg_ptr(self.process_info, sel_registerName(c"endActivity:".as_ptr()), self.activity);
+            }
+        }
+    }
+
+    pub(crate) fn order_window_back(ns_window: *mut c_void) {
+        if ns_window.is_null() {
+            return;
+        }
+        unsafe {
+            let msg_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            msg_ptr(ns_window, sel_registerName(c"orderBack:".as_ptr()), std::ptr::null_mut());
+        }
+    }
+}
+
 /// Opens the window and runs `app` until it quits or the window closes.
 pub fn run<A: App>(app: A) {
     crate::platform::status::prewarm_battery();
     let opts = Options::from_env();
     let (w, h) = if KMS { (0, 0) } else { opts.size };
-    let mut flags = F::FLAG_VSYNC_HINT as u32;
+    let background = !KMS
+        && !cfg!(target_os = "emscripten")
+        && (std::env::var_os("GIZLET_BACKGROUND_MODE").is_some_and(|v| v == "1")
+            || std::env::var_os("GIZLET_VIRTUAL_INPUT").is_some_and(|v| !v.is_empty()));
+    let mut flags = if background { 0 } else { F::FLAG_VSYNC_HINT as u32 };
     if !KMS {
         flags |= F::FLAG_MSAA_4X_HINT as u32;
     }
+    let mut hidden = false;
     // In a browser the page sizes the canvas (see `web::fit_canvas`), not the window.
     if !KMS && !cfg!(target_os = "emscripten") {
         flags |= F::FLAG_WINDOW_RESIZABLE as u32 | F::FLAG_WINDOW_HIGHDPI as u32;
-        let hidden = ["RAYUI_HIDDEN", "GIZLET_HIDDEN"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"));
+        hidden = ["RAYUI_HIDDEN", "GIZLET_HIDDEN"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"));
         if hidden {
             flags |= F::FLAG_WINDOW_HIDDEN as u32;
+        }
+        if background {
+            flags |= F::FLAG_WINDOW_UNFOCUSED as u32 | F::FLAG_WINDOW_ALWAYS_RUN as u32;
+        }
+        if hidden || background {
             #[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
             unsafe {
                 extern "C" {
@@ -335,6 +422,8 @@ pub fn run<A: App>(app: A) {
             }
         }
     }
+    #[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
+    let _bg_activity = background.then(macos_bg::ActivityGuard::begin);
     let title = std::ffi::CString::new(app.title().replace('\0', "")).unwrap_or_default();
     unsafe {
         let level = if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_ERROR };
@@ -344,6 +433,10 @@ pub fn run<A: App>(app: A) {
         if !ffi::IsWindowReady() {
             eprintln!("rayui: the display could not be opened");
             std::process::exit(1);
+        }
+        #[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
+        if background && !hidden {
+            macos_bg::order_window_back(ffi::GetWindowHandle());
         }
         if KMS {
             // Keep DISPLAY/DRM/EGL init logs above, then silence per-glyph FONT
