@@ -5,10 +5,14 @@
 //! draw. Applications can use the bundled tables (`ime-bundled`, enabled by
 //! default) or supply their own generated [`Dictionaries`].
 
-use std::borrow::Cow;
-use std::cmp::Ordering;
+mod pinyin;
+mod romaji;
+mod table;
 
-const MAX_READING: usize = 32;
+use std::borrow::Cow;
+
+pub(crate) const MAX_READING: usize = 32;
+pub(crate) const MAX_RECENT: usize = 64;
 
 /// The immutable language data used by an [`Ime`]. Applications can provide
 /// their own generated tables, while the optional `ime-bundled` feature makes
@@ -48,50 +52,6 @@ pub const BUNDLED_DICTIONARIES: Dictionaries =
 #[cfg(feature = "ime-bundled")]
 pub const BUNDLED_NOTICES: &str = include_str!("../assets/ime/NOTICES.txt");
 pub const PAGE_SIZE: usize = 5;
-
-// build_ime.py writes an offset table followed by sorted "reading value ..."
-// records. Leave the tables in read-only storage, including all homophones.
-fn lookup(data: &'static [u8], key: &str) -> Option<&'static str> {
-    if data.len() < 8 {
-        return None;
-    }
-    let read = |i: usize| -> Option<usize> {
-        let start = i.checked_mul(4)?;
-        let end = start.checked_add(4)?;
-        Some(u32::from_le_bytes(data.get(start..end)?.try_into().ok()?) as usize)
-    };
-    let first = read(0)?;
-    if first < 8 || first % 4 != 0 || first > data.len() {
-        return None;
-    }
-    let count = first / 4 - 1;
-    let last = read(count)?;
-    if last != data.len() || count == 0 {
-        return None;
-    }
-    let (mut lo, mut hi) = (0, count - 1);
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let a = read(mid)?;
-        let b = read(mid + 1)?;
-        if a > b || b > data.len() {
-            return None;
-        }
-        let row = data.get(a..b)?;
-        let end = row.iter().position(|&b| b == b' ')?;
-        match row[..end].cmp(key.as_bytes()) {
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            }
-            Ordering::Equal => return std::str::from_utf8(&row[end + 1..]).ok(),
-        }
-    }
-    None
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImeAction {
@@ -146,6 +106,8 @@ pub struct Ime {
     choices: Vec<Candidate>,
     selected: usize,
     too_long: bool,
+    // Bounded in-memory MRU session frequency boost `(key, word)` — never written to disk.
+    recent: Vec<(String, String)>,
 }
 
 impl Default for Ime {
@@ -170,6 +132,7 @@ impl Ime {
             choices: Vec::new(),
             selected: 0,
             too_long: false,
+            recent: Vec::new(),
         }
     }
 
@@ -233,22 +196,28 @@ impl Ime {
     pub fn reading(&self) -> &str {
         &self.reading
     }
+
     pub fn composing(&self) -> bool {
         !self.reading.is_empty()
     }
+
     pub fn choices(&self) -> &[Candidate] {
         &self.choices
     }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
+
     pub fn page(&self) -> &[Candidate] {
         let start = self.page_start();
         &self.choices[start..(start + PAGE_SIZE).min(self.choices.len())]
     }
+
     pub fn page_start(&self) -> usize {
         self.selected / PAGE_SIZE * PAGE_SIZE
     }
+
     /// The committed text followed by the editable reading for a field view.
     pub fn display_text(&self, committed: &str) -> String {
         if self.reading.is_empty() {
@@ -379,8 +348,13 @@ impl Ime {
                 self.too_long = true;
                 return false;
             }
+            let committed_key = self.reading[..choice.consumed].trim_end_matches('\'').to_owned();
+            let committed_word = choice.text.to_string();
             text.push_str(&choice.text);
             text.push_str(rest);
+            if self.mode == Mode::Pinyin && committed_word != committed_key {
+                self.record_recent(&committed_key, &committed_word);
+            }
             self.cancel();
         }
         true
@@ -393,10 +367,29 @@ impl Ime {
             self.too_long = true;
             return false;
         }
+        let consumed = choice.consumed;
+        let committed_key = self.reading[..consumed].trim_end_matches('\'').to_owned();
+        let committed_word = choice.text.to_string();
         text.push_str(&choice.text);
-        self.reading.drain(..choice.consumed);
+        if self.mode == Mode::Pinyin && committed_word != committed_key {
+            self.record_recent(&committed_key, &committed_word);
+        }
+        self.reading.drain(..consumed);
         self.refresh();
         true
+    }
+
+    fn record_recent(&mut self, key: &str, word: &str) {
+        if key.is_empty() || word.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.recent.iter().position(|(k, w)| k == key && w == word) {
+            let pair = self.recent.remove(pos);
+            self.recent.insert(0, pair);
+        } else {
+            self.recent.insert(0, (key.to_owned(), word.to_owned()));
+            self.recent.truncate(MAX_RECENT);
+        }
     }
 
     fn refresh(&mut self) {
@@ -409,106 +402,17 @@ impl Ime {
         let raw = &self.reading;
         match self.mode {
             Mode::Latin => unreachable!(),
-            Mode::Pinyin => pinyin(raw, self.dictionaries.pinyin, &mut self.choices),
-            Mode::Romaji => japanese(raw, self.dictionaries.japanese, &mut self.choices),
+            Mode::Pinyin => pinyin::candidates(raw, self.dictionaries.pinyin, &self.recent, &mut self.choices),
+            Mode::Romaji => romaji::candidates(raw, self.dictionaries.japanese, &mut self.choices),
         }
         // Always allow literal input, including unfinished spellings, via L.
         self.choices.push(Candidate { text: raw.clone().into(), consumed: raw.len() });
     }
 }
 
-fn pinyin(raw: &str, data: &'static [u8], choices: &mut Vec<Candidate>) {
-    if lookup(data, raw).is_none() {
-        if let Some(phrase) = segment(raw, data) {
-            choices.push(Candidate { text: phrase.into(), consumed: raw.len() });
-        }
-    }
-    // Longest word first, then let the user choose a shorter prefix and
-    // convert the remainder separately. Skip a separator after that prefix.
-    for end in (1..=raw.len()).rev() {
-        if let Some(words) = lookup(data, &raw[..end]) {
-            let consumed = end + usize::from(raw[end..].starts_with('\''));
-            choices.extend(words.split(' ').map(|word| Candidate { text: word.into(), consumed }));
-        }
-    }
-}
-
-/// Prefer the fewest dictionary words, breaking ties in favour of a longer
-/// first word. A partial syllable at the end must not be silently dropped.
-fn segment(raw: &str, data: &'static [u8]) -> Option<String> {
-    let mut best = [None; MAX_READING + 1];
-    best[raw.len()] = Some((0, "", raw.len()));
-    for start in (0..raw.len()).rev() {
-        for end in (start + 1..=raw.len()).rev() {
-            let next = end + usize::from(raw[end..].starts_with('\''));
-            let Some((cost, _, _)) = best[next] else { continue };
-            if best[start].is_some_and(|(n, _, _)| n <= cost + 1) {
-                continue;
-            }
-            let key = &raw[start..end];
-            if matches!(key, "m" | "n") {
-                continue;
-            }
-            if let Some(words) = lookup(data, key) {
-                best[start] = Some((cost + 1, words.split(' ').next()?, next));
-            }
-        }
-    }
-    let mut start = 0;
-    let mut phrase = String::new();
-    while start < raw.len() {
-        let (_, word, next) = best[start]?;
-        phrase.push_str(word);
-        start = next;
-    }
-    Some(phrase)
-}
-
-fn japanese(raw: &str, data: &'static [u8], choices: &mut Vec<Candidate>) {
-    let mut rest = raw;
-    let mut hira = String::new();
-    while !rest.is_empty() {
-        // In konnichiha the second n starts ni. A terminal nn is one ん.
-        let max = if rest.starts_with("nn") && rest.as_bytes().get(2).is_some_and(|c| b"aiueoy".contains(c)) {
-            1
-        } else {
-            rest.len().min(4)
-        };
-        let rule = (1..=max).rev().find_map(|n| lookup(data, &rest[..n]).map(|rule| (n, rule)));
-        let Some((n, rule)) = rule else {
-            // e.g. sh while waiting for the i in shi.
-            hira.push_str(&rest[..1]);
-            rest = &rest[1..];
-            continue;
-        };
-        let (kana, carry) = rule.split_once(' ').unwrap_or((rule, ""));
-        hira.push_str(kana);
-        rest = &rest[n - carry.len()..];
-    }
-    if hira == raw {
-        return;
-    }
-    let kata: String = hira
-        .chars()
-        .map(|ch| match ch {
-            'ぁ'..='ゖ' => char::from_u32(ch as u32 + 0x60).unwrap(),
-            _ => ch,
-        })
-        .collect();
-    let consumed = raw.len();
-    let kanji = lookup(data, &hira);
-    let distinct = hira != kata;
-    choices.push(Candidate { text: hira.into(), consumed });
-    if distinct {
-        choices.push(Candidate { text: kata.into(), consumed });
-    }
-    if let Some(words) = kanji {
-        choices.extend(words.split(' ').map(|word| Candidate { text: word.into(), consumed }));
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::table::{LegacyTable, PinyinDict, ScoredTable, ZhTableV2, PREFIX_SCAN_LIMIT};
     use super::*;
 
     pub(crate) const TEST_DICTIONARIES: Dictionaries =
@@ -525,26 +429,69 @@ pub(crate) mod tests {
         ime
     }
 
+    fn verify_scored_table(table: ScoredTable<'_>, name: &str) {
+        assert!(table.len() > 0, "{name} should not be empty");
+        let mut previous = "";
+        for i in 0..table.len() {
+            let (key, row) = table.row_at(i).unwrap_or_else(|| panic!("{name} row {i} malformed"));
+            assert!(key > previous, "{name} keys out of order: {previous:?} >= {key:?}");
+            assert!(key.len() <= MAX_READING, "{name} key too long: {key:?}");
+            let mut count = 0usize;
+            let mut prev_cost = 0u8;
+            for (word, cost) in row.iter() {
+                assert!(!word.is_empty() && cost >= 1, "{name} invalid entry in {key:?}");
+                if count == 0 {
+                    assert_eq!(row.min_cost, cost, "{name} min_cost mismatch on {key:?}");
+                } else {
+                    assert!(cost >= prev_cost, "{name} unsorted costs in {key:?}");
+                }
+                prev_cost = cost;
+                count += 1;
+            }
+            assert!(count > 0, "{name} empty row for {key:?}");
+            assert!(table.get(key).is_some(), "{name} binary search missed {key:?}");
+            previous = key;
+        }
+    }
+
     #[test]
     fn dictionaries_are_sorted_and_all_rows_are_reachable() {
-        for (data, japanese) in [(TEST_DICTIONARIES.pinyin, false), (TEST_DICTIONARIES.japanese, true)] {
-            let offset = |i: usize| u32::from_le_bytes(data[i * 4..][..4].try_into().unwrap()) as usize;
-            let count = offset(0) / 4 - 1;
-            assert_eq!(offset(count), data.len());
-            let mut previous = "";
-            for i in 0..count {
-                let row = std::str::from_utf8(&data[offset(i)..offset(i + 1)]).unwrap();
-                let (key, values) = row.split_once(' ').unwrap();
-                assert!(key > previous && !values.is_empty());
-                assert_eq!(lookup(data, key), Some(values));
-                if japanese && key.is_ascii() {
-                    assert!(key.len() <= 4);
-                    if let Some((_, carry)) = values.split_once(' ') {
-                        assert!(key.ends_with(carry) && key.len() > carry.len());
-                    }
+        let zh = ZhTableV2::parse(TEST_DICTIONARIES.pinyin).expect("zh.bin must be valid RYZH v2");
+        verify_scored_table(zh.lex, "zh.lex");
+        verify_scored_table(zh.pref, "zh.pref");
+        verify_scored_table(zh.abbr, "zh.abbr");
+
+        // Build-time invariant: every plain prefix whose full LEX range exceeds
+        // PREFIX_SCAN_LIMIT is precomputed in PREF.
+        let mut prefix_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for i in 0..zh.lex.len() {
+            let (key, _) = zh.lex.row_at(i).unwrap();
+            for len in 1..=key.len() {
+                let prefix = &key[..len];
+                if !prefix.contains('\'') {
+                    *prefix_counts.entry(prefix).or_insert(0) += 1;
                 }
-                previous = key;
             }
+        }
+        for (prefix, count) in prefix_counts {
+            if zh.pref.get(prefix).is_none() {
+                assert!(count <= PREFIX_SCAN_LIMIT, "hot prefix {prefix:?} ({count} rows) missing from PREF");
+            }
+        }
+
+        let ja = LegacyTable::parse(TEST_DICTIONARIES.japanese).expect("ja.bin must be valid v1");
+        let mut previous = "";
+        for i in 0..ja.len() {
+            let (key, values) = ja.row(i).unwrap();
+            assert!(key > previous && !values.is_empty());
+            assert_eq!(ja.lookup(key), Some(values));
+            if key.is_ascii() {
+                assert!(key.len() <= 4);
+                if let Some((_, carry)) = values.split_once(' ') {
+                    assert!(key.ends_with(carry) && key.len() > carry.len());
+                }
+            }
+            previous = key;
         }
     }
 
@@ -558,8 +505,20 @@ pub(crate) mod tests {
             ("xi'an", "西安"),
             ("chongqing", "重庆"),
             ("nv", "女"),
+            ("lv", "绿"),
             ("zhongwenshurufa", "中文输入法"),
             ("zhizizhangji", "质子掌机"),
+            ("woxiangwanyouxi", "我想玩游戏"),
+            ("zhegeyouxihenhaowan", "这个游戏很好玩"),
+            ("baokemeng", "宝可梦"),
+            ("kaiyuanzhangji", "开源掌机"),
+            ("saierdachuanshuo", "塞尔达传说"),
+            ("wodeshijie", "我的世界"),
+            ("wangzherongyao", "王者荣耀"),
+            ("guaiwulieren", "怪物猎人"),
+            ("yuanshen", "原神"),
+            ("fangan", "方案"),
+            ("moniqi", "模拟器"),
         ] {
             let ime = draft(Mode::Pinyin, raw);
             assert_eq!(ime.choices()[0].text, expected, "{raw}");
@@ -572,6 +531,147 @@ pub(crate) mod tests {
         assert!(ime.input(&mut text, 2, ' '));
         assert_eq!(text, "你好");
         assert!(!ime.composing());
+    }
+
+    #[test]
+    fn pinyin_supports_abbreviations_prefixes_and_partial_trailing_syllables() {
+        // Abbreviations (initials).
+        for (raw, expected) in [("nh", "你好"), ("mnq", "模拟器"), ("bkm", "宝可梦")] {
+            let ime = draft(Mode::Pinyin, raw);
+            assert_eq!(ime.choices()[0].text, expected, "abbr {raw}");
+            assert_eq!(ime.choices()[0].consumed, raw.len());
+        }
+        for (raw, expected) in [("zg", "中国"), ("yx", "游戏"), ("zz", "质子"), ("wd", "我的")] {
+            let ime = draft(Mode::Pinyin, raw);
+            assert!(
+                ime.page().iter().any(|c| c.text == expected && c.consumed == raw.len()),
+                "abbr {raw} missing {expected} on first page: {:?}",
+                ime.page()
+            );
+        }
+        assert!(draft(Mode::Pinyin, "sz").choices().iter().any(|c| c.text == "设置" && c.consumed == 2));
+
+        // Prefix completion (hot PREF + bounded LEX range scan).
+        for (raw, expected) in [
+            ("zh", "中"),
+            ("zhongg", "中国"),
+            ("baokem", "宝可梦"),
+            ("saier", "塞尔达"),
+            ("moniq", "模拟器"),
+            ("nih", "你好"),
+        ] {
+            let ime = draft(Mode::Pinyin, raw);
+            assert!(
+                ime.page().iter().any(|c| c.text == expected && c.consumed == raw.len()),
+                "prefix {raw} missing {expected} on first page: {:?}",
+                ime.page()
+            );
+        }
+
+        // Multi-syllable with incomplete trailing syllable.
+        let ime = draft(Mode::Pinyin, "woxiangwanyoux");
+        assert_eq!(ime.choices()[0].text, "我想玩游戏");
+        assert_eq!(ime.choices()[0].consumed, "woxiangwanyoux".len());
+
+        // Multi-word abbreviation can commit a prefix and keep the remainder editable.
+        let mut ime = draft(Mode::Pinyin, "wdsj");
+        let wd_idx = ime.choices().iter().position(|c| c.text == "我的" && c.consumed == 2).unwrap();
+        let mut text = String::new();
+        assert!(ime.commit_candidate(wd_idx, &mut text, 16));
+        assert_eq!((text.as_str(), ime.reading()), ("我的", "sj"));
+    }
+
+    #[test]
+    fn session_mru_promotes_repeated_choice_without_touching_disk() {
+        let mut ime = Ime::new(TEST_DICTIONARIES);
+        ime.set_mode(Mode::Pinyin);
+        let mut text = String::new();
+        for c in "fangan".chars() {
+            assert!(ime.input(&mut text, 32, c));
+        }
+        assert_eq!(ime.choices()[0].text, "方案");
+        let alt_idx = ime.choices().iter().position(|c| c.text == "反感").expect("反感 should exist");
+        assert!(ime.commit_candidate(alt_idx, &mut text, 32));
+        assert_eq!(text, "反感");
+
+        // Re-typing fangan in the same session boosts 反感 ahead of 方案.
+        for c in "fangan".chars() {
+            assert!(ime.input(&mut text, 32, c));
+        }
+        assert_eq!(ime.choices()[0].text, "反感");
+        ime.cancel();
+
+        // Committing a non-default composed sentence promotes that whole sentence on repeat.
+        for c in "nihaoshijie".chars() {
+            assert!(ime.input(&mut text, 64, c));
+        }
+        assert_eq!(ime.choices()[0].text, "你好世界");
+        let alt_sent_idx = ime
+            .choices()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, c)| c.consumed == "nihaoshijie".len() && c.text != "nihaoshijie")
+            .expect("should have a non-default composed sentence")
+            .0;
+        let alt_sent = ime.choices()[alt_sent_idx].text.to_string();
+        assert!(ime.commit_candidate(alt_sent_idx, &mut text, 64));
+        for c in "nihaoshijie".chars() {
+            assert!(ime.input(&mut text, 64, c));
+        }
+        assert_eq!(ime.choices()[0].text, alt_sent);
+    }
+
+    #[test]
+    fn legacy_v1_chinese_table_remains_compatible() {
+        // Build a minimal valid v1 table: "ni 你 拟", "nihao 你好".
+        let rows = ["ni 你 拟", "nihao 你好"];
+        let mut blob = vec![0u8; 4 * (rows.len() + 1)];
+        for (i, row) in rows.iter().enumerate() {
+            let off = blob.len() as u32;
+            blob[i * 4..i * 4 + 4].copy_from_slice(&off.to_le_bytes());
+            blob.extend_from_slice(row.as_bytes());
+        }
+        let end = blob.len() as u32;
+        blob[rows.len() * 4..rows.len() * 4 + 4].copy_from_slice(&end.to_le_bytes());
+        let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
+
+        assert!(matches!(PinyinDict::parse(leaked), Some(PinyinDict::V1(_))));
+        let mut ime = Ime::new(Dictionaries::new(leaked, &[]));
+        assert!(ime.set_mode(Mode::Pinyin));
+        let mut text = String::new();
+        for c in "nihao".chars() {
+            assert!(ime.input(&mut text, 16, c));
+        }
+        assert_eq!(ime.choices()[0].text, "你好");
+        assert_eq!(ime.choices()[1].text, "你");
+    }
+
+    #[test]
+    fn corrupt_tables_and_edge_case_readings_never_panic() {
+        // Too-short RYZH headers are not advertised as usable dictionaries.
+        assert!(PinyinDict::parse(b"RYZH").is_none());
+        let mut short_ime = Ime::new(Dictionaries::new(b"RYZH", &[]));
+        assert!(!short_ime.set_mode(Mode::Pinyin));
+
+        // Malformed RYZH headers >= 8 bytes must be rejected cleanly instead of panicking or misparsing as v1.
+        for bad in [&b"RYZH\x02\x00\x00\x00short"[..], b"RYZH\x03\x00\x00\x00012345678901234567890123"] {
+            assert!(PinyinDict::parse(bad).is_none());
+            let mut ime = Ime::new(Dictionaries::new(bad, &[]));
+            assert!(ime.set_mode(Mode::Pinyin));
+            let mut text = String::new();
+            assert!(ime.input(&mut text, 16, 'n'));
+            assert_eq!(ime.choices().len(), 1);
+            assert_eq!(ime.choices()[0].text, "n");
+        }
+
+        // Apostrophe edge cases and single-letter hot prefixes stay safe and non-empty.
+        for spelling in ["z", "zh", "xi'", "xi''an"] {
+            let ime = draft(Mode::Pinyin, spelling);
+            assert!(ime.choices().last().is_some_and(|c| c.text == spelling));
+        }
+        assert!(draft(Mode::Pinyin, "z").choices().len() > 1);
+        assert!(draft(Mode::Pinyin, "xi'").choices()[0].text != "xi'");
     }
 
     #[test]

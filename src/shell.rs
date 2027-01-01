@@ -159,9 +159,9 @@ impl Strings {
 
     pub fn ime_pinyin_hint(&self) -> &'static str {
         if self.is_zh() {
-            "输入拼音，ü 用 v"
+            "输入拼音或简拼，ü 用 v"
         } else {
-            "Type pinyin (v for ü)"
+            "Type pinyin or initials (v for ü)"
         }
     }
 
