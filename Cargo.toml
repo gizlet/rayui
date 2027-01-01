@@ -1,6 +1,6 @@
 [package]
 name = "rayui"
-version = "0.13.0"
+version = "0.14.0"
 description = "Gizlet-style declarative UI for Rust and raylib: gamepad-first, pointer-ready, one layout for every screen"
 edition = "2021"
 license = "MIT"
@@ -15,7 +15,7 @@ default = ["ime-bundled"]
 # letting raylib-sys build a desktop raylib, and read the handheld's controls
 # from evdev through gizlet-device-input. See build.rs.
 gizlet-os = ["raylib-sys/nobuild", "gizlet-device-input/evdev"]
-# Embed the standard Chinese Pinyin and Japanese romaji tables (~2.9 MiB).
+# Embed the standard Chinese Pinyin and Japanese romaji tables (~3.8 MiB).
 # Apps that do not use the on-screen keyboard (or pass their own Dictionaries)
 # can set `default-features = false`.
 ime-bundled = []
