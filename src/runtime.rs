@@ -1798,6 +1798,12 @@ fn hash_theme<H: std::hash::Hasher>(theme: &Theme, h: &mut H) {
         color_bits(c.primary),
         color_bits(c.primary_bright),
         color_bits(c.on_primary),
+        color_bits(c.focus),
+        color_bits(c.focus_bright),
+        color_bits(c.focus_keyline),
+        color_bits(c.focus_halo),
+        color_bits(c.on_focus),
+        color_bits(c.focus_text),
         color_bits(c.error),
         color_bits(c.success),
         color_bits(c.warning),
@@ -2842,6 +2848,19 @@ mod tests {
         let mut states = base;
         states.states.disabled = 0.5;
         assert_ne!(digest(&states), base_h, "disabled state opacity changes hash");
+
+        for (name, edit) in [
+            ("focus", (|t: &mut Theme| t.colors.focus = crate::theme::rgb(0x112233)) as fn(&mut Theme)),
+            ("focus_bright", |t: &mut Theme| t.colors.focus_bright = crate::theme::rgb(0x112233)),
+            ("focus_keyline", |t: &mut Theme| t.colors.focus_keyline = crate::theme::rgb(0x112233)),
+            ("focus_halo", |t: &mut Theme| t.colors.focus_halo = crate::theme::rgb(0x112233)),
+            ("on_focus", |t: &mut Theme| t.colors.on_focus = crate::theme::rgb(0x112233)),
+            ("focus_text", |t: &mut Theme| t.colors.focus_text = crate::theme::rgb(0x112233)),
+        ] {
+            let mut themed = base;
+            edit(&mut themed);
+            assert_ne!(digest(&themed), base_h, "{name} color role changes hash");
+        }
     }
 
     #[test]

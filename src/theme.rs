@@ -40,6 +40,33 @@ pub fn hex(s: &str) -> Option<Color> {
 
 /// Color roles. Names follow Material where the role matches; `background_*`
 /// is the page's vertical gradient.
+///
+/// # Color rules
+///
+/// 1. **Focus uses focus roles only.** Gamepad focus is expressed by `focus`,
+///    never `primary`. `primary` expresses actions and active/selected values
+///    (filled buttons, toggles, slider fills, selected chips, checkmarks,
+///    progress). Focus yellow (`#ffd23a`) sits ~160° away from primary blue or
+///    green so focused primary controls stay immediately distinguishable.
+/// 2. **Three-layer focus ring.** Every focus ring draws via
+///    [`crate::paint::Painter::focus_stroke`]: element → separating
+///    `focus_halo` gap → pulsing `focus` stroke → thin `focus_keyline`
+///    (1.5 lu `#1a1d23` on light schemes for >= 3:1 WCAG 2.4.11 edge contrast;
+///    matches `background_bottom` on dark schemes so it stays invisible).
+/// 3. **Focus pulse stays within focus roles.** The pulse interpolates between
+///    `focus` and `focus_bright`, never `primary_bright`; [`Self::with_primary`]
+///    leaves all focus roles intact.
+/// 4. **Text on focus-filled surfaces uses `on_focus`** (such as focused
+///    on-screen keyboard keys), kept at `#1a1d23` (>= 11:1 on `#ffd23a`).
+/// 5. **Focused section headings use `focus_text`** (`#ffd23a` on dark,
+///    deep amber `#7a5000` on light, >= 5.6:1 on light backgrounds) instead of
+///    drawing the raw focus stroke color as text.
+/// 6. **Small-screen light readability.** Light neutral and focus text roles
+///    (`on_surface`, `on_surface_variant`, `faint`, `focus_text`) maintain at
+///    least 4.5:1 contrast against `background_bottom` (`#e4e7ec`), and light
+///    semantic roles (`primary`, `error`, `success`, `warning`) maintain at
+///    least 4.5:1 against `surface` (`#ffffff`) with `on_primary` >= 4.5:1 on
+///    `primary`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorScheme {
     pub dark: bool,
@@ -51,12 +78,25 @@ pub struct ColorScheme {
     pub outline: Color,
     pub on_surface: Color,
     pub on_surface_variant: Color,
-    /// Disabled text and placeholder glyphs.
+    /// Muted captions, counts, placeholders, ticks, and disabled text.
     pub faint: Color,
     pub primary: Color,
-    /// The bright end of the focus pulse.
+    /// Bright brand highlight derived alongside `primary` (not used for focus).
     pub primary_bright: Color,
     pub on_primary: Color,
+    /// Focus indicator stroke, focused key fill, and slider focus knob.
+    pub focus: Color,
+    /// The bright end of the focus pulse.
+    pub focus_bright: Color,
+    /// Thin outer keyline around focus rings (`#1a1d23` on light; equals
+    /// `background_bottom` on dark so it blends invisibly).
+    pub focus_keyline: Color,
+    /// Separating halo gap between a focused element and its focus stroke.
+    pub focus_halo: Color,
+    /// Text and icons drawn on top of a `focus`-filled surface.
+    pub on_focus: Color,
+    /// Focused section headings and labels.
+    pub focus_text: Color,
     pub error: Color,
     pub success: Color,
     pub warning: Color,
@@ -79,6 +119,12 @@ impl ColorScheme {
             primary: rgb(0x34b6ff),
             primary_bright: rgb(0x9ee3ff),
             on_primary: rgb(0x06121c),
+            focus: rgb(0xffd23a),
+            focus_bright: rgb(0xfff0b3),
+            focus_keyline: rgb(0x121418),
+            focus_halo: rgb(0x15181e),
+            on_focus: rgb(0x1a1d23),
+            focus_text: rgb(0xffd23a),
             error: rgb(0xff5d63),
             success: rgb(0x3ddc97),
             warning: rgb(0xff9a3d),
@@ -96,21 +142,27 @@ impl ColorScheme {
             surface_variant: rgb(0xeef0f4),
             outline: rgb(0xd6dae1),
             on_surface: rgb(0x1a1d23),
-            on_surface_variant: rgb(0x5a6170),
-            faint: rgb(0x99a0ab),
-            primary: rgb(0x0f86ea),
-            primary_bright: rgb(0x5cc1ff),
+            on_surface_variant: rgb(0x3f4654),
+            faint: rgb(0x5e6675),
+            primary: rgb(0x0b6fcb),
+            primary_bright: rgb(0x4aa3f0),
             on_primary: rgb(0xffffff),
-            error: rgb(0xe5484d),
-            success: rgb(0x18a874),
-            warning: rgb(0xf07a1a),
+            focus: rgb(0xffd23a),
+            focus_bright: rgb(0xffe78a),
+            focus_keyline: rgb(0x1a1d23),
+            focus_halo: rgb(0xffffff),
+            on_focus: rgb(0x1a1d23),
+            focus_text: rgb(0x7a5000),
+            error: rgb(0xc93038),
+            success: rgb(0x107d56),
+            warning: rgb(0xb85609),
             shadow: rgba(0x1e283c, 70),
             scrim: rgba(0x141820, 110),
         }
     }
 
     /// The same scheme with `primary` (and its bright end) replaced, for an
-    /// app's brand color.
+    /// app's brand color. Focus roles are intentionally left untouched.
     pub fn with_primary(mut self, primary: Color) -> ColorScheme {
         self.primary = primary;
         self.primary_bright = mix(primary, rgb(0xffffff), 0.55);
@@ -512,5 +564,67 @@ mod tests {
         let s = StateLayers { hovered: 0.1, focused: 0.2, pressed: 0.3, disabled: 0.4 };
         assert_eq!(s.opacity(&States { focused: true, pressed: true, ..States::default() }), 0.3);
         assert_eq!(s.opacity(&States { disabled: true, pressed: true, ..States::default() }), 0.0);
+    }
+
+    fn relative_luminance(c: Color) -> f64 {
+        let lin = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Color, b: Color) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn light_text_and_semantic_roles_meet_contrast_floor() {
+        let l = ColorScheme::light();
+        for bg in [l.background_bottom, l.surface] {
+            assert!(contrast(l.on_surface, bg) >= 12.0);
+            assert!(contrast(l.on_surface_variant, bg) >= 7.0);
+            assert!(contrast(l.faint, bg) >= 4.5);
+            assert!(contrast(l.focus_text, bg) >= 5.5);
+            assert!(contrast(l.on_surface, bg) > contrast(l.on_surface_variant, bg));
+            assert!(contrast(l.on_surface_variant, bg) > contrast(l.faint, bg));
+        }
+        for sem in [l.primary, l.error, l.success, l.warning] {
+            assert!(contrast(sem, l.surface) >= 4.5, "semantic {sem:?} on surface");
+            assert!(contrast(sem, l.background_bottom) >= 3.8, "semantic {sem:?} on background_bottom");
+        }
+        assert!(contrast(l.on_primary, l.primary) >= 4.5);
+    }
+
+    #[test]
+    fn focus_roles_are_high_contrast_and_independent_of_primary() {
+        for s in [ColorScheme::light(), ColorScheme::dark()] {
+            assert!(contrast(s.on_focus, s.focus) >= 7.0);
+            assert!(contrast(s.on_focus, s.focus_bright) >= 7.0);
+            let branded = s.with_primary(rgb(0x087b6c));
+            assert_eq!(branded.focus, s.focus);
+            assert_eq!(branded.focus_bright, s.focus_bright);
+            assert_eq!(branded.focus_keyline, s.focus_keyline);
+            assert_eq!(branded.focus_halo, s.focus_halo);
+            assert_eq!(branded.on_focus, s.on_focus);
+            assert_eq!(branded.focus_text, s.focus_text);
+        }
+
+        let light = ColorScheme::light();
+        assert!(contrast(light.focus_keyline, light.surface) >= 3.0);
+        assert!(contrast(light.focus_keyline, light.background_bottom) >= 3.0);
+        assert!(contrast(light.focus_keyline, light.primary) >= 3.0);
+
+        let dark = ColorScheme::dark();
+        assert_eq!(dark.focus_keyline, dark.background_bottom);
+        assert!(contrast(dark.focus, dark.surface) >= 7.0);
+        assert!(contrast(dark.focus, dark.surface_variant) >= 7.0);
+        assert!(contrast(dark.focus_text, dark.background_bottom) >= 7.0);
     }
 }

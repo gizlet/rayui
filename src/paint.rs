@@ -2343,24 +2343,51 @@ impl Painter {
         }
     }
 
-    /// The focus color: the primary color, pulsing toward its bright end while the user acts.
+    /// The focus color: `focus`, pulsing toward `focus_bright` while the user acts.
     pub fn focus_color(&self) -> Color {
         let c = self.theme.colors;
         let wave = (self.time * 3.2).sin() as f32 / 2.0;
-        crate::theme::mix(c.primary, c.primary_bright, (0.5 + wave * self.pulse) * 0.75)
+        crate::theme::mix(c.focus, c.focus_bright, (0.5 + wave * self.pulse) * 0.75)
+    }
+
+    /// Draws the three-layer focus stroke around `(x, y, w, h)` with corner radius `radius`:
+    /// separating `focus_halo` gap (`gap`), pulsing `focus` stroke (`thick`), and a 1.5 lu outer
+    /// `focus_keyline` when it differs from `background_bottom` (light themes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn focus_stroke(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, gap: f32, thick: f32) {
+        let gap = gap.max(0.0);
+        let thick = thick.max(0.0);
+        if thick <= 0.0 {
+            return;
+        }
+        let pal = self.theme.colors;
+        let c = self.focus_color();
+        let outer = gap + thick;
+        let (fx, fy, fw, fh, fr) = (x - outer, y - outer, w + 2.0 * outer, h + 2.0 * outer, radius + outer);
+        // When fully opaque, tuck the halo and keyline slightly underneath the
+        // focus stroke so analytical SDF antialiasing never leaves a seam.
+        let overlap = if self.opacity >= 0.999 { 0.75_f32.min(thick * 0.5) } else { 0.0 };
+        self.begin_pass();
+        if gap > 0.0 {
+            let halo = if pal.dark { alpha(pal.focus_halo, 0.9) } else { alpha(pal.focus_halo, 0.95) };
+            let ho = gap + overlap;
+            self.outline(x - ho, y - ho, w + 2.0 * ho, h + 2.0 * ho, radius + ho, gap + overlap, halo);
+        }
+        if pal.dark {
+            self.outline(fx - 4.0, fy - 4.0, fw + 8.0, fh + 8.0, fr + 4.0, 5.0, alpha(c, 0.18));
+        }
+        if pal.focus_keyline != pal.background_bottom {
+            let key = 1.5;
+            let ko = outer + key;
+            self.outline(x - ko, y - ko, w + 2.0 * ko, h + 2.0 * ko, radius + ko, key + overlap, pal.focus_keyline);
+        }
+        self.outline(fx, fy, fw, fh, fr, thick, c);
+        self.end_pass();
     }
 
     /// The focus ring around a rounded rectangle, with a short pop when focus arrives.
     pub fn focus_ring(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, pop: f32) {
-        let gap = 3.0 + pop * 4.0;
-        let thick = 4.0;
-        let c = self.focus_color();
-        let (x, y, w, h, r) =
-            (x - gap - thick, y - gap - thick, w + 2.0 * (gap + thick), h + 2.0 * (gap + thick), radius + gap + thick);
-        self.begin_pass();
-        self.outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 5.0, alpha(c, 0.18));
-        self.outline(x, y, w, h, r, thick, c);
-        self.end_pass();
+        self.focus_stroke(x, y, w, h, radius, 2.0 + pop.max(0.0) * 4.0, 3.5);
     }
 }
 
