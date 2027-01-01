@@ -39,6 +39,14 @@ fn mru_viterbi_bonus(recent: &[(String, String)], key: &str, word: &str) -> u8 {
     mru_rank(recent, key, word).map_or(0, |pos| 24u8.saturating_sub((pos / 4) as u8).max(10))
 }
 
+fn tier2_score(recent: &[(String, String)], raw: &str, word: &str, base_cost: u32) -> u32 {
+    if let Some(rank) = mru_rank(recent, raw, word) {
+        rank as u32
+    } else {
+        MRU_BASE + base_cost
+    }
+}
+
 fn push_unique(
     choices: &mut Vec<Candidate>,
     seen: &mut HashSet<Cow<'static, str>>,
@@ -91,23 +99,21 @@ fn candidates_v2(raw: &str, table: ZhTableV2<'static>, recent: &[(String, String
         if !lex_paths.is_empty() {
             lex_sentence_hit = true;
             for (cost, phrase) in lex_paths {
-                tier2.push((MRU_BASE + cost, Cow::Owned(phrase)));
+                let score = tier2_score(recent, raw, &phrase, cost);
+                tier2.push((score, Cow::Owned(phrase)));
             }
         } else if !raw.ends_with('\'') {
             for (cost, phrase) in viterbi_lex_partial_tail(raw, &table, recent) {
-                tier2.push((MRU_BASE + cost, Cow::Owned(phrase)));
+                let score = tier2_score(recent, raw, &phrase, cost);
+                tier2.push((score, Cow::Owned(phrase)));
             }
         }
 
         // 2b. Direct prefix completion (O(log N) via PREF or bounded <= 256 LEX range scan).
         if !raw.contains('\'') {
             for (word, cost) in prefix_top(&table, raw, PREFIX_LIMIT) {
-                let eff = if let Some(rank) = mru_rank(recent, raw, word) {
-                    rank as u32
-                } else {
-                    MRU_BASE + u32::from(cost) + PREFIX_PENALTY
-                };
-                tier2.push((eff, Cow::Borrowed(word)));
+                let score = tier2_score(recent, raw, word, u32::from(cost) + PREFIX_PENALTY);
+                tier2.push((score, Cow::Borrowed(word)));
             }
         }
 
@@ -116,18 +122,15 @@ fn candidates_v2(raw: &str, table: ZhTableV2<'static>, recent: &[(String, String
             let mut exact_abbr_count = 0usize;
             if let Some(row) = table.abbr.get(raw) {
                 for (word, cost) in row.iter() {
-                    let eff = if let Some(rank) = mru_rank(recent, raw, word) {
-                        rank as u32
-                    } else {
-                        MRU_BASE + u32::from(cost) + ABBR_PENALTY
-                    };
-                    tier2.push((eff, Cow::Borrowed(word)));
+                    let score = tier2_score(recent, raw, word, u32::from(cost) + ABBR_PENALTY);
+                    tier2.push((score, Cow::Borrowed(word)));
                     exact_abbr_count += 1;
                 }
             }
             if raw.len() >= 4 && exact_abbr_count < VITERBI_K {
                 for (cost, phrase) in viterbi_table(raw, &table.abbr, recent, true) {
-                    tier2.push((MRU_BASE + cost + ABBR_VITERBI_PENALTY, Cow::Owned(phrase)));
+                    let score = tier2_score(recent, raw, &phrase, cost + ABBR_VITERBI_PENALTY);
+                    tier2.push((score, Cow::Owned(phrase)));
                 }
             }
         }

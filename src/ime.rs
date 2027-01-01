@@ -599,6 +599,27 @@ pub(crate) mod tests {
             assert!(ime.input(&mut text, 32, c));
         }
         assert_eq!(ime.choices()[0].text, "反感");
+        ime.cancel();
+
+        // Committing a non-default composed sentence promotes that whole sentence on repeat.
+        for c in "nihaoshijie".chars() {
+            assert!(ime.input(&mut text, 64, c));
+        }
+        assert_eq!(ime.choices()[0].text, "你好世界");
+        let alt_sent_idx = ime
+            .choices()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, c)| c.consumed == "nihaoshijie".len() && c.text != "nihaoshijie")
+            .expect("should have a non-default composed sentence")
+            .0;
+        let alt_sent = ime.choices()[alt_sent_idx].text.to_string();
+        assert!(ime.commit_candidate(alt_sent_idx, &mut text, 64));
+        for c in "nihaoshijie".chars() {
+            assert!(ime.input(&mut text, 64, c));
+        }
+        assert_eq!(ime.choices()[0].text, alt_sent);
     }
 
     #[test]
