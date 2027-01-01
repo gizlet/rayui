@@ -400,9 +400,13 @@ fn slider(p: &mut Painter, x: f32, cy: f32, w: f32, v: f32, s: &States) {
     if s.focused || s.pressed {
         p.circle(kx, cy, 22.0, alpha(p.focus_color(), 0.2));
     }
+    let knob_r = if s.focused || s.pressed { 14.0 } else { 11.0 };
+    if s.focused && c.focus_keyline != c.background_bottom {
+        p.circle(kx, cy, knob_r + 1.5, disabled(p, c.focus_keyline, s));
+    }
     let knob = if s.focused { p.focus_color() } else { c.on_surface };
-    p.circle(kx, cy, if s.focused || s.pressed { 14.0 } else { 11.0 }, disabled(p, knob, s));
-    p.circle(kx, cy, 5.0, c.surface_variant);
+    p.circle(kx, cy, knob_r, disabled(p, knob, s));
+    p.circle(kx, cy, 5.0, if s.focused { c.on_focus } else { c.surface_variant });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,7 +652,9 @@ fn key_colors(p: &Painter, face: &KeyFace, accent: bool, active: bool, s: &State
     } else {
         rgb(0xe9ecf1)
     };
-    let fg = if s.focused || accent {
+    let fg = if s.focused {
+        c.on_focus
+    } else if accent {
         c.on_primary
     } else if active {
         c.primary
@@ -661,9 +667,12 @@ fn key_colors(p: &Painter, face: &KeyFace, accent: bool, active: bool, s: &State
 pub(crate) fn key_bg(p: &Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {
     let c = p.colors();
     let radius = p.theme.shape.medium - 2.0;
-    let (bg, _) = key_colors(p, face, accent, active, s);
+    let (bg, fg) = key_colors(p, face, accent, active, s);
     p.rect(r.x, r.y, r.w, r.h, radius, bg);
-    state_layer(p, r, radius, c.on_surface, s);
+    if s.focused && c.focus_keyline != c.background_bottom {
+        p.outline(r.x, r.y, r.w, r.h, radius, 1.5, c.focus_keyline);
+    }
+    state_layer(p, r, radius, fg, s);
 }
 
 pub(crate) fn key_face(p: &mut Painter, r: Rect, face: &KeyFace, accent: bool, active: bool, s: &States) {

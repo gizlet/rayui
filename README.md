@@ -4,7 +4,7 @@ Gizlet-style user interfaces for Rust and [raylib](https://www.raylib.com/). App
 
 - **Gamepad first, pointer ready.** Components see semantic actions (`Move`, `Activate`, `Back`, `Adjust`, `Page`) and pointer events (`Down`, `Move`, `Up` with an id), never buttons. Which key or controller button is which Gizlet button comes from [gizlet-device-input](https://github.com/gizlet/device-input): the player's mapping from the Launcher (`GIZLET_INPUT_CONFIG`) or gizlet.io, the defaults, and the A/B swap Gizlet OS asks for (`GIZLET_SWAP_AB=1`). The mouse works today, and touch screens can be added later as more pointers.
 - **One layout for every screen.** Everything is laid out in logical units: the screen's short side is 720 units and its long side at least 960. A 640×480 handheld, a 1280×720 window, a portrait panel and a 4K monitor all get the same layout at their own scale.
-- **The launcher's look.** Colors, type, shapes, the focus ring and its pulse, the hint bar and the interface sounds come from Gizlet OS's launcher. The design tokens follow Material's: color roles, a type scale, shape and elevation levels, state layers, motion, and a `compact` (gamepad) and `comfortable` (touch) density.
+- **The launcher's look.** Colors, type, shapes, the focus ring and its pulse, the hint bar and the interface sounds come from Gizlet OS's launcher. The design tokens follow Material's: color roles, a type scale, shape and elevation levels, state layers, motion, and a `compact` (gamepad) and `comfortable` (touch) density. Focus uses its own high-contrast role family (`focus`, `focus_bright`, `focus_halo`, `focus_keyline`, `on_focus`, `focus_text` — sun yellow `#ffd23a` with a `#1a1d23` outer keyline on light themes), separated from `primary` so a focused primary button, switch, chip, or key never blends into its own accent fill. Light-theme text and semantic roles are calibrated for small handheld screens (`>= 4.5:1` for neutral/focus text on `background_bottom` and semantic roles on `surface`).
 - **Quiet when still.** Once input stops and animations settle, rayui stops redrawing and only polls the controls. This matters on the software-rendered handhelds.
 
 Try the [gallery](https://rayui.gizlet.io/) in a browser. It is also published in the Gizlet Store as [rayui gallery](https://github.com/gizlet/rayui-gallery).
@@ -15,7 +15,7 @@ rayui is not on crates.io. Depend on a release tag:
 
 ```toml
 [dependencies]
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.11.2" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.13.0" }
 
 [features]
 # Link Gizlet runtime 1's libraylib.so and read the handheld's controls from evdev.
@@ -175,7 +175,7 @@ Hints are read from the handlers: the hint bar shows what the focused element an
 Apps that do not use the on-screen keyboard — or that supply their own generated tables — can disable the bundled dictionaries (~2.9 MiB) with `default-features = false`:
 
 ```toml
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.11.2", default-features = false }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.13.0", default-features = false }
 ```
 
 Self-drawn apps and custom layouts can also drive [`rayui::ime::Ime`](src/ime.rs) directly (with `Ime::bundled()` or custom [`Dictionaries`](src/ime.rs) built by [`build_ime.py`](build_ime.py)):
